@@ -587,6 +587,20 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             }
 
+            // A party has one polynomial commitment.  A message that names a party twice is
+            // refused whole, as the sender has not said which commitment is the party's.
+            let mut party_ids = HashSet::new();
+            for (party_id, _) in &dkg_public_shares.comms {
+                if !party_ids.insert(*party_id) {
+                    warn!(
+                        signer_id = %dkg_public_shares.signer_id,
+                        %party_id,
+                        "DkgPublicShares rejected: more than one commitment for a party"
+                    );
+                    return Ok(());
+                }
+            }
+
             let waiting = self
                 .dkg_wait_signer_ids
                 .remove(&dkg_public_shares.signer_id);
@@ -987,7 +1001,9 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
     }
 
     fn dkg_end_gathered(&mut self) -> Result<(), Error> {
-        // Cache the polynomials used in DKG for the aggregator
+        // Cache the polynomials used in DKG for the aggregator.  The key is computed from this
+        // map below, so it must hold this round's commitments and nothing else.
+        self.party_polynomials.clear();
         for signer_id in self.dkg_private_shares.keys() {
             if let Some(dkg_public_shares) = &self.dkg_public_shares.get(signer_id) {
                 for (party_id, comm) in &dkg_public_shares.comms {
@@ -1030,22 +1046,13 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             )));
         }
 
-        // Calculate the aggregate public key
+        // Calculate the aggregate public key from the polynomials cached above, which are the
+        // ones the aggregator is given when signing.  Each party has one commitment there, so the
+        // key reported here is always the key the signature shares are checked against.
         let key = self
-            .dkg_end_messages
-            .keys()
-            .flat_map(|signer_id| {
-                if let Some(dkg_public_shares) = self.dkg_public_shares.get(signer_id) {
-                    dkg_public_shares.comms.clone()
-                } else {
-                    warn!(
-                        signer_id = %signer_id,
-                        "No DkgPublicShares from signer who sent DkgEnd"
-                    );
-                    vec![]
-                }
-            })
-            .fold(Point::default(), |s, (_, comm)| {
+            .party_polynomials
+            .values()
+            .fold(Point::default(), |s, comm| {
                 if let Some(p) = comm.poly.first() {
                     s + p
                 } else {
@@ -1918,6 +1925,96 @@ pub mod test {
     #[test]
     fn dkg_end_gathered_rejects_bad_public_shares_v2() {
         dkg_end_gathered_rejects_bad_public_shares::<v2::Aggregator, v2::Signer>();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn public_shares_naming_a_party_twice_v1() {
+        crate::state_machine::coordinator::test::public_shares_naming_a_party_twice::<
+            FireCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn public_shares_naming_a_party_twice_v2() {
+        crate::state_machine::coordinator::test::public_shares_naming_a_party_twice::<
+            FireCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    /// The key the coordinator reports is the key its aggregator checks signature shares
+    /// against: both come from `party_polynomials`, which holds one commitment for each party.
+    fn reported_key_is_the_aggregators_key<Aggregator: AggregatorTrait, SignerType: SignerTrait>() {
+        let (mut coordinators, _) = run_dkg::<FireCoordinator<Aggregator>, SignerType>(5, 2);
+        let coordinator = coordinators.first_mut().unwrap();
+        let aggregators_key = |coordinator: &FireCoordinator<Aggregator>| {
+            coordinator
+                .party_polynomials
+                .values()
+                .fold(Point::default(), |s, comm| s + comm.poly[0])
+        };
+
+        // After an ordinary round
+        assert_eq!(
+            coordinator.aggregate_public_key,
+            Some(aggregators_key(coordinator))
+        );
+
+        // And when the stored public shares hold a second valid commitment for one party.  The
+        // coordinators refuse such a message at receipt, so it is put there by hand.
+        let mut rng = create_rng();
+        let (signer_id, party_id) = {
+            let (signer_id, shares) = coordinator.dkg_public_shares.iter().next().unwrap();
+            (*signer_id, shares.comms[0].0)
+        };
+        let poly = crate::vss::VSS::random_poly(coordinator.config.threshold - 1, &mut rng);
+        let second = PolyCommitment {
+            id: ID::new(
+                &crate::compute::id(party_id),
+                &poly.data()[0],
+                &coordinator.current_dkg_id.to_be_bytes(),
+                &mut rng,
+            ),
+            poly: poly
+                .data()
+                .iter()
+                .map(|a| a * crate::curve::point::G)
+                .collect(),
+        };
+        coordinator
+            .dkg_public_shares
+            .get_mut(&signer_id)
+            .unwrap()
+            .comms
+            .push((party_id, second));
+        coordinator.dkg_end_gathered().unwrap();
+        assert_eq!(
+            coordinator.aggregate_public_key,
+            Some(aggregators_key(coordinator))
+        );
+
+        // And when the map holds a commitment that is not from this round
+        let stray = coordinator.party_polynomials[&party_id].clone();
+        coordinator.party_polynomials.insert(u32::MAX, stray);
+        coordinator.dkg_end_gathered().unwrap();
+        assert!(!coordinator.party_polynomials.contains_key(&u32::MAX));
+        assert_eq!(
+            coordinator.aggregate_public_key,
+            Some(aggregators_key(coordinator))
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn reported_key_is_the_aggregators_key_v1() {
+        reported_key_is_the_aggregators_key::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn reported_key_is_the_aggregators_key_v2() {
+        reported_key_is_the_aggregators_key::<v2::Aggregator, v2::Signer>();
     }
 
     /// The signers refuse a proof of knowledge copied from another party, and the coordinator
