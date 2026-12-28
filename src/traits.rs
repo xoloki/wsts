@@ -164,6 +164,15 @@ pub trait Aggregator: Clone + Debug + PartialEq {
     /// Construct an Aggregator with the passed parameters
     fn new(num_keys: u32, threshold: u32) -> Self;
 
+    /// Check that the signer `signer_id` owns the party `party_id`, by the same rule as
+    /// `Signer::validate_party_id`.  The coordinators use this to refuse a commitment sent for
+    /// someone else's party.
+    fn signer_owns_party(
+        signer_id: u32,
+        party_id: u32,
+        signer_key_ids: &HashMap<u32, HashSet<u32>>,
+    ) -> bool;
+
     /// Initialize an Aggregator with the passed polynomial commitments
     fn init(&mut self, poly_comms: &HashMap<u32, PolyCommitment>) -> Result<(), AggregatorError>;
 

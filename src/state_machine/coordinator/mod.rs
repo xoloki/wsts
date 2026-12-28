@@ -77,7 +77,8 @@ pub enum Error {
     #[error("DKG public shares digest mismatch from signers {0:?}")]
     DkgPublicSharesMismatch(Vec<u32>),
     #[error("DKG public shares from signer {0} were refused as invalid")]
-    /// A signer's DKG public shares failed verification and were refused at receipt
+    /// A signer's DKG public shares failed verification, or were for a party the signer doesn't
+    /// own or for the same party twice, and were refused at receipt
     DkgPublicSharesInvalid(u32),
     /// Signers acknowledged a different set of DKG private shares than the coordinator accepted
     #[error("DKG private shares digest mismatch from signers {0:?}")]
@@ -416,7 +417,7 @@ pub mod test {
         curve::{ecdsa, point::Point, point::G, scalar::Scalar},
         errors::AggregatorError,
         net::{DkgFailure, DkgStatus, Message, Packet, SignatureShareResponse, SignatureType},
-        schnorr,
+        schnorr::{self, ID},
         state_machine::{
             coordinator::{Config, Coordinator as CoordinatorTrait, Error, State},
             signer::{Error as SignerError, Signer, State as SignerState},
@@ -425,6 +426,7 @@ pub mod test {
         },
         traits::Signer as SignerTrait,
         util::create_rng,
+        vss::VSS,
     };
 
     static INIT: Once = Once::new();
@@ -2192,6 +2194,71 @@ pub mod test {
         assert!(result.is_ok());
     }
 
+    /// A signer can't replace another signer's commitment at the coordinator.
+    ///
+    /// Signer 1 sends its honest DkgPublicShares to the signers, and to the coordinator a version
+    /// with one more commitment, for a party of signer 0.  The proof of knowledge in it is valid
+    /// for that party.  The signers would refuse such a message, so the coordinator must too.
+    /// Otherwise it computes a group key that is not the key the signers hold.
+    ///
+    /// Returns the coordinator and the results it reported.
+    pub fn commitment_for_another_signers_party<
+        Coordinator: CoordinatorTrait,
+        SignerType: SignerTrait,
+    >() -> (Coordinator, Vec<OperationResult>) {
+        let (mut coordinators, mut signers) = setup::<Coordinator, SignerType>(5, 2);
+        let mut coordinator = coordinators.remove(0);
+        let mut rng = create_rng();
+
+        let begin = coordinator.start_dkg_round(None).unwrap();
+        let mut packets = vec![];
+        for signer in signers.iter_mut() {
+            packets.extend(
+                signer
+                    .process_inbound_messages(std::slice::from_ref(&begin), &mut rng)
+                    .unwrap(),
+            );
+        }
+
+        let mut results = vec![];
+        let mut victim_party = None;
+        for packet in &packets {
+            let mut packet = packet.clone();
+            let Message::DkgPublicShares(ref mut shares) = packet.msg else {
+                panic!("expected DkgPublicShares, got {:?}", packet.msg);
+            };
+            if shares.signer_id == 0 {
+                victim_party = Some(shares.comms[0].0);
+            } else if shares.signer_id == 1 {
+                let party_id = victim_party.expect("signer 0 answers first");
+                let threshold = coordinator.get_config().threshold;
+                let poly = VSS::random_poly(threshold - 1, &mut rng);
+                let comm = PolyCommitment {
+                    id: ID::new(
+                        &compute::id(party_id),
+                        &poly.data()[0],
+                        &shares.dkg_id.to_be_bytes(),
+                        &mut rng,
+                    ),
+                    poly: poly.data().iter().map(|a| a * G).collect(),
+                };
+                assert!(crate::common::check_public_shares(
+                    &comm,
+                    threshold as usize,
+                    &shares.dkg_id.to_be_bytes()
+                ));
+                shares.comms.push((party_id, comm));
+            }
+            let (outbound, result) = coordinator.process(&packet).unwrap();
+            assert!(outbound.is_none());
+            results.extend(result);
+        }
+
+        // The message is refused whole
+        assert!(!coordinator.save().dkg_public_shares.contains_key(&1));
+        (coordinator, results)
+    }
+
     pub fn empty_public_shares<Coordinator: CoordinatorTrait, SignerType: SignerTrait>(
         num_signers: u32,
         keys_per_signer: u32,
@@ -2374,6 +2441,44 @@ pub mod test {
         }
         assert!(!copied.borrow().is_empty());
         (coordinators.remove(0), results)
+    }
+
+    /// A `DkgPublicShares` message that names a party twice is refused whole.
+    ///
+    /// A party has one polynomial commitment.  Signer 1 repeats the entry for its first party,
+    /// and the coordinator must not store the message.
+    ///
+    /// Returns the coordinator and the results it reported.
+    pub fn public_shares_naming_a_party_twice<
+        Coordinator: CoordinatorTrait,
+        SignerType: SignerTrait,
+    >() -> (Coordinator, Vec<OperationResult>) {
+        let (mut coordinators, mut signers) = setup::<Coordinator, SignerType>(5, 2);
+        let mut coordinator = coordinators.remove(0);
+        let mut rng = create_rng();
+        let mut results = vec![];
+
+        let begin = coordinator.start_dkg_round(None).unwrap();
+        for signer in signers.iter_mut() {
+            let packets = signer
+                .process_inbound_messages(std::slice::from_ref(&begin), &mut rng)
+                .unwrap();
+            assert_eq!(packets.len(), 1);
+            let mut packet = packets[0].clone();
+            let Message::DkgPublicShares(ref mut shares) = packet.msg else {
+                panic!("expected DkgPublicShares, got {:?}", packet.msg);
+            };
+            if shares.signer_id == 1 {
+                let repeated = shares.comms[0].clone();
+                shares.comms.push(repeated);
+            }
+            let (outbound, result) = coordinator.process(&packet).unwrap();
+            assert!(outbound.is_none());
+            results.extend(result);
+        }
+
+        assert!(!coordinator.save().dkg_public_shares.contains_key(&1));
+        (coordinator, results)
     }
 
     pub fn empty_private_shares<Coordinator: CoordinatorTrait, SignerType: SignerTrait>(

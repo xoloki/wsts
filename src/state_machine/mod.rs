@@ -63,7 +63,8 @@ pub enum DkgError {
     DkgPrivateSharesMismatch(Vec<u32>),
     /// The coordinator refused a signer's DKG public shares: a polynomial commitment failed
     /// verification, either because its degree was wrong or because its proof of knowledge of
-    /// the constant term did not check out.
+    /// the constant term did not check out, or the message had a commitment for a party its sender
+    /// doesn't own, or more than one commitment for a party.
     ///
     /// This names the sender, not necessarily a malicious party: the same error covers a buggy
     /// signer. It is reported rather than waited out because the FROST coordinator has no

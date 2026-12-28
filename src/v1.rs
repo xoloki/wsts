@@ -467,6 +467,14 @@ impl traits::Aggregator for Aggregator {
         }
     }
 
+    fn signer_owns_party(
+        signer_id: u32,
+        party_id: u32,
+        signer_key_ids: &HashMap<u32, HashSet<u32>>,
+    ) -> bool {
+        <Signer as traits::Signer>::validate_party_id(signer_id, party_id, signer_key_ids)
+    }
+
     /// Initialize the Aggregator polynomial
     fn init(&mut self, comms: &HashMap<u32, PolyCommitment>) -> Result<(), AggregatorError> {
         let threshold = self.threshold.try_into()?;
