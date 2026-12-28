@@ -1908,7 +1908,7 @@ dependencies = [
 
 [[package]]
 name = "wsts"
-version = "15.0.3"
+version = "15.1.0"
 dependencies = [
  "aes-gcm",
  "bitcoin",
