@@ -399,7 +399,7 @@ pub mod test {
         curve::{ecdsa, point::Point, point::G, scalar::Scalar},
         errors::AggregatorError,
         net::{DkgFailure, Message, Packet, SignatureShareResponse, SignatureType},
-        schnorr,
+        schnorr::{self, ID},
         state_machine::{
             coordinator::{Config, Coordinator as CoordinatorTrait, Error, State},
             signer::{Error as SignerError, Signer},
@@ -408,6 +408,7 @@ pub mod test {
         },
         traits::Signer as SignerTrait,
         util::create_rng,
+        vss::VSS,
     };
 
     static INIT: Once = Once::new();
@@ -1961,6 +1962,70 @@ pub mod test {
         let messages = outbound_messages.clone();
         let result = feedback_messages_with_errors(&mut coordinators, &mut signers, &messages);
         assert!(result.is_ok());
+    }
+
+    /// A signer can't replace another signer's commitment at the coordinator.
+    ///
+    /// Signer 1 sends its honest DkgPublicShares to the signers, and to the coordinator a version
+    /// with one more commitment, for a party of signer 0.  The proof of knowledge in it is valid
+    /// for that party.  The signers would refuse such a message, so the coordinator must too.
+    /// Otherwise it computes a group key that is not the key the signers hold.
+    pub fn commitment_for_another_signers_party<
+        Coordinator: CoordinatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        let (mut coordinators, mut signers) = setup::<Coordinator, SignerType>(5, 2);
+        let mut coordinator = coordinators.remove(0);
+        let mut rng = create_rng();
+
+        let begin = coordinator.start_dkg_round(None).unwrap();
+        let mut packets = vec![];
+        for signer in signers.iter_mut() {
+            packets.extend(
+                signer
+                    .process_inbound_messages(std::slice::from_ref(&begin), &mut rng)
+                    .unwrap(),
+            );
+        }
+
+        let mut results = vec![];
+        let mut victim_party = None;
+        for packet in &packets {
+            let mut packet = packet.clone();
+            let Message::DkgPublicShares(ref mut shares) = packet.msg else {
+                panic!("expected DkgPublicShares, got {:?}", packet.msg);
+            };
+            if shares.signer_id == 0 {
+                victim_party = Some(shares.comms[0].0);
+            } else if shares.signer_id == 1 {
+                let party_id = victim_party.expect("signer 0 answers first");
+                let threshold = coordinator.get_config().threshold;
+                let poly = VSS::random_poly(threshold - 1, &mut rng);
+                let comm = PolyCommitment {
+                    id: ID::new(
+                        &compute::id(party_id),
+                        &poly.data()[0],
+                        &shares.dkg_id.to_be_bytes(),
+                        &mut rng,
+                    ),
+                    poly: poly.data().iter().map(|a| a * G).collect(),
+                };
+                assert!(crate::common::check_public_shares(
+                    &comm,
+                    threshold as usize,
+                    &shares.dkg_id.to_be_bytes()
+                ));
+                shares.comms.push((party_id, comm));
+            }
+            results.push(coordinator.process(&packet).unwrap());
+        }
+
+        // The message is refused whole, so the coordinator is still waiting for signer 1
+        assert!(results.iter().all(|(o, r)| o.is_none() && r.is_none()));
+        assert_eq!(coordinator.get_state(), State::DkgPublicGather);
+        let saved = coordinator.save();
+        assert_eq!(saved.dkg_public_shares.len(), 4);
+        assert!(!saved.dkg_public_shares.contains_key(&1));
     }
 
     pub fn empty_public_shares<Coordinator: CoordinatorTrait, SignerType: SignerTrait>(
