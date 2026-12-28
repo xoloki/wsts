@@ -391,8 +391,8 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             }
 
-            // Validate before caching anything, and refuse the whole message if any commitment is
-            // malformed.  `party_polynomials` is not filled here but in `dkg_end_gathered`, when
+            // Validate before caching anything, and refuse the whole message if any commitment
+            // can't be used.  `party_polynomials` is not filled here but in `dkg_end_gathered`, when
             // the round has succeeded: until then the aggregate key is still the previous round's,
             // and signing must not pair that key with this round's polynomials.
             let threshold: usize = self
@@ -400,24 +400,39 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 .threshold
                 .try_into()
                 .map_err(Error::TryFromInt)?;
+            // A party has one polynomial commitment, sent by the signer that owns the party.  The
+            // signers ignore a message with a commitment for a party its sender doesn't own, and
+            // accepting it here would let the sender replace another party's commitment.
+            let mut party_ids = HashSet::new();
             for (party_id, comm) in &dkg_public_shares.comms {
-                if !check_party_public_shares(
+                let refused = if !Aggregator::signer_owns_party(
+                    dkg_public_shares.signer_id,
+                    *party_id,
+                    &self.config.public_keys.signer_key_ids,
+                ) {
+                    "signer doesn't own this party"
+                } else if !party_ids.insert(*party_id) {
+                    "more than one commitment for a party"
+                } else if !check_party_public_shares(
                     *party_id,
                     comm,
                     threshold,
                     &self.current_dkg_id.to_be_bytes(),
                 ) {
-                    warn!(
-                        signer_id = %dkg_public_shares.signer_id,
-                        %party_id,
-                        "DkgPublicShares rejected: bad polynomial commitment"
-                    );
-                    // Fail the round rather than keep waiting for this signer. FROST has no
-                    // timeouts, so returning quietly here would leave the round outstanding
-                    // forever with only this log line to explain it.
-                    self.move_to(State::Idle)?;
-                    return Err(Error::DkgPublicSharesInvalid(dkg_public_shares.signer_id));
-                }
+                    "bad polynomial commitment"
+                } else {
+                    continue;
+                };
+                warn!(
+                    signer_id = %dkg_public_shares.signer_id,
+                    %party_id,
+                    "DkgPublicShares rejected: {refused}"
+                );
+                // Fail the round rather than keep waiting for this signer. FROST has no
+                // timeouts, so returning quietly here would leave the round outstanding
+                // forever with only this log line to explain it.
+                self.move_to(State::Idle)?;
+                return Err(Error::DkgPublicSharesInvalid(dkg_public_shares.signer_id));
             }
 
             self.ids_to_await.remove(&dkg_public_shares.signer_id);
@@ -1585,6 +1600,43 @@ pub mod test {
         dkg_end_gathered_rejects_bad_public_shares::<v2::Aggregator, v2::Signer>();
     }
 
+    /// The coordinator refused signer 1's `DkgPublicShares` and ended the round, naming signer 1.
+    fn refused_and_failed<Aggregator: AggregatorTrait>(
+        (coordinator, results): (FrostCoordinator<Aggregator>, Vec<OperationResult>),
+    ) {
+        assert!(
+            matches!(
+                results[..],
+                [OperationResult::DkgError(DkgError::DkgPublicSharesInvalid(
+                    1
+                ))]
+            ),
+            "{results:?}"
+        );
+        assert_eq!(coordinator.get_state(), State::Idle);
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn public_shares_naming_a_party_twice_v1() {
+        refused_and_failed(
+            crate::state_machine::coordinator::test::public_shares_naming_a_party_twice::<
+                FrostCoordinator<v1::Aggregator>,
+                v1::Signer,
+            >(),
+        );
+    }
+
+    #[test]
+    fn public_shares_naming_a_party_twice_v2() {
+        refused_and_failed(
+            crate::state_machine::coordinator::test::public_shares_naming_a_party_twice::<
+                FrostCoordinator<v2::Aggregator>,
+                v2::Signer,
+            >(),
+        );
+    }
+
     /// A proof of knowledge copied from another party is refused at receipt, and the round fails
     /// naming its sender
     fn copied_proof_of_knowledge<Aggregator: AggregatorTrait, SignerType: SignerTrait>() {
@@ -1616,6 +1668,78 @@ pub mod test {
     #[test]
     fn copied_proof_of_knowledge_v2() {
         copied_proof_of_knowledge::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// A second `DkgPublicShares` from a signer whose first was accepted is ignored, whatever it
+    /// holds.  As a first message it would be refused and end the round.  As a second it must
+    /// not, or a signer could end a round after the coordinator has accepted it.
+    fn second_public_shares_cannot_end_the_round<
+        Aggregator: AggregatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        let (mut coordinators, mut signers) =
+            setup::<FrostCoordinator<Aggregator>, SignerType>(5, 2);
+        let mut coordinator = coordinators.remove(0);
+        let mut rng = create_rng();
+
+        let begin = coordinator.start_dkg_round(None).unwrap();
+        let mut packets = vec![];
+        for signer in signers.iter_mut().take(2) {
+            packets.extend(
+                signer
+                    .process_inbound_messages(std::slice::from_ref(&begin), &mut rng)
+                    .unwrap(),
+            );
+        }
+        let Message::DkgPublicShares(ref victim) = packets[0].msg else {
+            panic!("expected DkgPublicShares, got {:?}", packets[0].msg);
+        };
+        assert_eq!(victim.signer_id, 0);
+        let victim_party = victim.comms[0].0;
+
+        // Signer 1's honest message is accepted
+        let first = packets[1].clone();
+        let (outbound, result) = coordinator.process(&first).unwrap();
+        assert!(outbound.is_none());
+        assert!(result.is_none());
+        let accepted = coordinator.dkg_public_shares[&1].comms.len();
+
+        // A second message from signer 1 that names a party twice
+        let mut repeats = first.clone();
+        let Message::DkgPublicShares(ref mut shares) = repeats.msg else {
+            panic!("expected DkgPublicShares, got {:?}", repeats.msg);
+        };
+        assert_eq!(shares.signer_id, 1);
+        let repeated = shares.comms[0].clone();
+        shares.comms.push(repeated);
+
+        // And one with a commitment for a party of signer 0
+        let mut foreign = first.clone();
+        let Message::DkgPublicShares(ref mut shares) = foreign.msg else {
+            panic!("expected DkgPublicShares, got {:?}", foreign.msg);
+        };
+        let comm = shares.comms[0].1.clone();
+        shares.comms.push((victim_party, comm));
+
+        for second in [repeats, foreign] {
+            let (outbound, result) = coordinator.process(&second).unwrap();
+            assert!(outbound.is_none());
+            assert!(result.is_none(), "{result:?}");
+            assert_eq!(coordinator.state, State::DkgPublicGather);
+            assert_eq!(coordinator.dkg_public_shares[&1].comms.len(), accepted);
+            assert_eq!(coordinator.dkg_public_shares.len(), 1);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn second_public_shares_cannot_end_the_round_v1() {
+        second_public_shares_cannot_end_the_round::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn second_public_shares_cannot_end_the_round_v2() {
+        second_public_shares_cannot_end_the_round::<v2::Aggregator, v2::Signer>();
     }
 
     #[cfg(feature = "with_v1")]
@@ -1838,6 +1962,12 @@ pub mod test {
         let mut rng = create_rng();
         let (coordinators, _) = setup::<FrostCoordinator<Aggregator>, Signer>(2, 1);
         let mut coordinator: FrostCoordinator<Aggregator> = coordinators[0].clone();
+        // The commitments below are for party 0.  In v1 a party is a key, so signer 0 must own it.
+        coordinator
+            .config
+            .public_keys
+            .signer_key_ids
+            .insert(0, HashSet::from([0]));
 
         coordinator.start_dkg_round(None).unwrap(); // = State::DkgPublicGather;
 
@@ -1953,6 +2083,27 @@ pub mod test {
             coordinator.get_state(),
             State::Idle,
             "a refused message must end the round"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn commitment_for_another_signers_party_v1() {
+        refused_and_failed(
+            crate::state_machine::coordinator::test::commitment_for_another_signers_party::<
+                FrostCoordinator<v1::Aggregator>,
+                v1::Signer,
+            >(),
+        );
+    }
+
+    #[test]
+    fn commitment_for_another_signers_party_v2() {
+        refused_and_failed(
+            crate::state_machine::coordinator::test::commitment_for_another_signers_party::<
+                FrostCoordinator<v2::Aggregator>,
+                v2::Signer,
+            >(),
         );
     }
 
