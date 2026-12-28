@@ -346,6 +346,20 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             }
 
+            // A party has one polynomial commitment.  A message that names a party twice is
+            // refused whole, as the sender has not said which commitment is the party's.
+            let mut party_ids = HashSet::new();
+            for (party_id, _) in &dkg_public_shares.comms {
+                if !party_ids.insert(*party_id) {
+                    warn!(
+                        signer_id = %dkg_public_shares.signer_id,
+                        %party_id,
+                        "DkgPublicShares rejected: more than one commitment for a party"
+                    );
+                    return Ok(());
+                }
+            }
+
             // Validate before caching anything, and refuse the whole message if any commitment is
             // malformed.  `party_polynomials` is not filled here but in `dkg_end_gathered`, when
             // the round has succeeded: until then the aggregate key is still the previous round's,
@@ -1424,6 +1438,23 @@ pub mod test {
     #[test]
     fn dkg_end_gathered_rejects_bad_public_shares_v2() {
         dkg_end_gathered_rejects_bad_public_shares::<v2::Aggregator, v2::Signer>();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn public_shares_naming_a_party_twice_v1() {
+        crate::state_machine::coordinator::test::public_shares_naming_a_party_twice::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn public_shares_naming_a_party_twice_v2() {
+        crate::state_machine::coordinator::test::public_shares_naming_a_party_twice::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
     }
 
     /// A proof of knowledge copied from another party is refused at receipt

@@ -2147,6 +2147,43 @@ pub mod test {
         (coordinators.remove(0), results)
     }
 
+    /// A `DkgPublicShares` message that names a party twice is refused whole.
+    ///
+    /// A party has one polynomial commitment.  Signer 1 repeats the entry for its first party,
+    /// and the coordinator must not store the message: it keeps waiting for signer 1, as it
+    /// would if signer 1 had sent nothing.
+    pub fn public_shares_naming_a_party_twice<
+        Coordinator: CoordinatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        let (mut coordinators, mut signers) = setup::<Coordinator, SignerType>(5, 2);
+        let mut coordinator = coordinators.remove(0);
+        let mut rng = create_rng();
+
+        let begin = coordinator.start_dkg_round(None).unwrap();
+        for signer in signers.iter_mut() {
+            let packets = signer
+                .process_inbound_messages(std::slice::from_ref(&begin), &mut rng)
+                .unwrap();
+            assert_eq!(packets.len(), 1);
+            let mut packet = packets[0].clone();
+            let Message::DkgPublicShares(ref mut shares) = packet.msg else {
+                panic!("expected DkgPublicShares, got {:?}", packet.msg);
+            };
+            if shares.signer_id == 1 {
+                let repeated = shares.comms[0].clone();
+                shares.comms.push(repeated);
+            }
+            let (outbound, result) = coordinator.process(&packet).unwrap();
+            assert!(outbound.is_none() && result.is_none());
+        }
+
+        assert_eq!(coordinator.get_state(), State::DkgPublicGather);
+        let saved = coordinator.save();
+        assert_eq!(saved.dkg_public_shares.len(), 4);
+        assert!(!saved.dkg_public_shares.contains_key(&1));
+    }
+
     pub fn empty_private_shares<Coordinator: CoordinatorTrait, SignerType: SignerTrait>(
         num_signers: u32,
         keys_per_signer: u32,
