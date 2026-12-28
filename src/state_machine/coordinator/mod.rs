@@ -332,7 +332,12 @@ pub trait Coordinator: Clone + Debug + PartialEq + StateMachine<State, Error> {
     /// Set the coordinator public key
     fn set_coordinator_public_key(&mut self, key: Option<ecdsa::PublicKey>);
 
-    /// Initialize Coordinator from partial saved state
+    /// Install a key made elsewhere, so that this coordinator can sign under it without having run
+    /// the DKG.  `current_dkg_id` must also be the ID of the DKG round that made the key, or the
+    /// signers will ignore the requests.
+    ///
+    /// The coordinator does not learn which signers took part in that DKG, so it does not refuse
+    /// answers from one that did not; such a signer can make a signing round fail.
     fn set_key_and_party_polynomials(
         &mut self,
         aggregate_key: Point,
@@ -389,7 +394,7 @@ pub mod test {
     use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
     use crate::{
-        common::SignatureShare,
+        common::{PolyCommitment, SignatureShare},
         compute,
         curve::{ecdsa, point::Point, point::G, scalar::Scalar},
         errors::AggregatorError,
@@ -566,12 +571,140 @@ pub mod test {
         assert_eq!(coordinator.get_state(), State::DkgPublicGather);
     }
 
+    /// A new coordinator that holds the key `other` holds, installed and not from a DKG of its own
+    fn with_installed_key<Coordinator: CoordinatorTrait>(other: &Coordinator) -> Coordinator {
+        let other = other.save();
+        let mut state = Coordinator::new(other.config.clone()).save();
+        state.current_dkg_id = other.current_dkg_id;
+        let mut coordinator = Coordinator::load(&state);
+        coordinator
+            .set_key_and_party_polynomials(
+                other.aggregate_public_key.unwrap(),
+                other.party_polynomials.into_iter().collect(),
+            )
+            .unwrap();
+        coordinator
+    }
+
+    /// A coordinator that is given its key must be able to sign under it
+    pub fn installed_key_signs<Coordinator: CoordinatorTrait, SignerType: SignerTrait>() {
+        let (coordinators, mut signers) = run_dkg::<Coordinator, SignerType>(5, 2);
+        let mut fresh = [with_installed_key(&coordinators[0])];
+
+        // One that still has the record of its own DKG round when a key is installed
+        let mut installed_over = coordinators[1].clone();
+        let state = installed_over.save();
+        assert!(!state.dkg_end_messages.is_empty());
+        installed_over
+            .set_key_and_party_polynomials(
+                state.aggregate_public_key.unwrap(),
+                state.party_polynomials.into_iter().collect(),
+            )
+            .unwrap();
+        assert!(
+            installed_over.save().dkg_end_messages.is_empty(),
+            "installing a key must clear the record of the round run before it"
+        );
+
+        // One that has run a DKG and then lost its polynomials, given its key back
+        let mut reused = coordinators[1].clone();
+        let state = reused.save();
+        assert!(!state.dkg_end_messages.is_empty());
+        reused.reset();
+        reused
+            .set_key_and_party_polynomials(
+                state.aggregate_public_key.unwrap(),
+                state.party_polynomials.into_iter().collect(),
+            )
+            .unwrap();
+        let mut reused = [reused];
+
+        for signature_type in [
+            SignatureType::Frost,
+            SignatureType::Schnorr,
+            SignatureType::Taproot(None),
+        ] {
+            run_sign(&mut fresh, &mut signers, b"installed", signature_type);
+            run_sign(&mut reused, &mut signers, b"installed", signature_type);
+        }
+    }
+
+    /// The aggregate key outlives the polynomials it goes with when a DKG round starts and when
+    /// the coordinator is reset.  Signing must be refused then: with no record of who has the key,
+    /// or with another round's polynomials, it would accuse honest signers or return a signature
+    /// that is not valid under the coordinator's own key.
+    pub fn no_signing_without_polynomials<
+        Coordinator: CoordinatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        let (coordinators, mut signers) = run_dkg::<Coordinator, SignerType>(5, 2);
+        let refused = |coordinator: &mut Coordinator| {
+            assert!(coordinator.get_aggregate_public_key().is_some());
+            let result = coordinator.start_signing_round(b"no", SignatureType::Frost, None);
+            assert!(
+                matches!(result, Err(Error::MissingAggregatePublicKey)),
+                "{result:?}"
+            );
+        };
+
+        let mut reset = coordinators[0].clone();
+        reset.reset();
+        refused(&mut reset);
+
+        // A second round, up to where the coordinator is waiting for the signers to finish it
+        let mut rekeying = [with_installed_key(&coordinators[0])];
+        let mut pending = vec![rekeying[0].start_dkg_round(None).unwrap()];
+        for _ in 0..4 {
+            (pending, _) = feedback_messages(&mut rekeying, &mut signers, &pending);
+        }
+        assert!(matches!(pending[0].msg, Message::DkgEndBegin(_)));
+        assert_eq!(rekeying[0].get_state(), State::DkgEndGather);
+        refused(&mut rekeying[0]);
+
+        // Which does not disturb the round
+        let (_, results) = feedback_messages(&mut rekeying, &mut signers, &pending);
+        assert!(
+            matches!(results.as_slice(), [OperationResult::Dkg(_)]),
+            "{results:?}"
+        );
+        run_sign(&mut rekeying, &mut signers, b"yes", SignatureType::Frost);
+    }
+
+    /// The aggregator indexes polynomials up to the threshold, so one of any other length must
+    /// be refused when the key is installed, and a short one not found by a panic when it signs
+    pub fn installed_polynomials_are_checked<
+        Coordinator: CoordinatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        let (coordinators, _) = run_dkg::<Coordinator, SignerType>(5, 2);
+        let state = coordinators[0].save();
+        let key = state.aggregate_public_key.unwrap();
+        let mut coordinator = Coordinator::new(state.config.clone());
+
+        let threshold = state.config.threshold as usize;
+        for len in [0, 1, threshold - 1, threshold + 1] {
+            let mut polys: Vec<_> = state.party_polynomials.clone().into_iter().collect();
+            let bad_id = compute::id(polys[0].0);
+            polys[0].1.poly.resize(len, G);
+            let result = coordinator.set_key_and_party_polynomials(key, polys);
+            assert!(
+                matches!(&result, Err(Error::Aggregator(AggregatorError::BadPolyCommitments(ids))) if *ids == [bad_id]),
+                "{len} coefficients: {result:?}"
+            );
+            assert!(coordinator.get_aggregate_public_key().is_none());
+        }
+    }
+
     pub fn start_signing_round<Coordinator: CoordinatorTrait>(sign_id: Option<u64>) {
         let mut rng = create_rng();
         let config = Config::new(10, 40, 28, Scalar::random(&mut rng));
         let mut coordinator = Coordinator::new(config);
 
-        coordinator.set_aggregate_public_key(Some(Point::new()));
+        let poly: Vec<Point> = (0..28).map(|_| Scalar::random(&mut rng) * G).collect();
+        let id = schnorr::ID::new(&Scalar::from(1), &Scalar::random(&mut rng), &[], &mut rng);
+        coordinator
+            .set_key_and_party_polynomials(poly[0], vec![(1, PolyCommitment { id, poly })])
+            .unwrap();
 
         let msg = "It was many and many a year ago, in a kingdom by the sea"
             .as_bytes()
