@@ -1110,6 +1110,48 @@ pub mod test {
         );
     }
 
+    /// The same coordinators and signers must be able to run DKG again, both after a round that
+    /// completed and after one that was abandoned part way, and sign under each new key.
+    pub fn repeated_dkg<Coordinator: CoordinatorTrait, SignerType: SignerTrait>() {
+        let (mut coordinators, mut signers) = run_dkg::<Coordinator, SignerType>(5, 2);
+        let mut key = coordinators[0].get_aggregate_public_key().unwrap();
+
+        for abandon_first in [false, false, true] {
+            if abandon_first {
+                // Stop once the coordinators hold every private share, then give up on the round
+                let mut pending = vec![coordinators[0].start_dkg_round(None).unwrap()];
+                for _ in 0..3 {
+                    (pending, _) = feedback_messages(&mut coordinators, &mut signers, &pending);
+                }
+                assert!(matches!(pending[0].msg, Message::DkgPrivateSharesDone(_)));
+                for coordinator in coordinators.iter_mut() {
+                    coordinator.reset();
+                }
+            }
+
+            let mut pending = vec![coordinators[0].start_dkg_round(None).unwrap()];
+            let mut results = vec![];
+            while !pending.is_empty() {
+                let (outbound, round_results) =
+                    feedback_messages(&mut coordinators, &mut signers, &pending);
+                results.extend(round_results);
+                pending = outbound;
+            }
+            let [OperationResult::Dkg(new_key)] = results.as_slice() else {
+                panic!(
+                    "DKG must complete again, got {results:?} in state {:?}",
+                    coordinators[0].get_state()
+                );
+            };
+            assert_ne!(*new_key, key);
+            key = *new_key;
+
+            for signature_type in [SignatureType::Frost, SignatureType::Taproot(None)] {
+                run_sign(&mut coordinators, &mut signers, b"new key", signature_type);
+            }
+        }
+    }
+
     pub fn verify_packet_sigs<Coordinator: CoordinatorTrait, SignerType: SignerTrait>() {
         verify_removed_coordinator_key_on_signers::<Coordinator, SignerType>();
         verify_removed_coordinator_key_on_coordinator::<Coordinator, SignerType>();

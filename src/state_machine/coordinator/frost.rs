@@ -248,6 +248,10 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
     /// Ask signers to send DKG public shares
     pub fn start_public_shares(&mut self) -> Result<Packet, Error> {
         self.dkg_public_shares.clear();
+        // Left over from an earlier round these would make every new DkgPrivateShares look like a
+        // duplicate, and count signers from that round among the ones that finished this one.
+        self.dkg_private_shares.clear();
+        self.dkg_end_messages.clear();
         self.party_polynomials.clear();
         self.ids_to_await = (0..self.config.num_signers).collect();
         info!(
@@ -1393,6 +1397,23 @@ pub mod test {
         util::create_rng,
         v2,
     };
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn repeated_dkg_v1() {
+        crate::state_machine::coordinator::test::repeated_dkg::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn repeated_dkg_v2() {
+        crate::state_machine::coordinator::test::repeated_dkg::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
 
     #[test]
     #[cfg(feature = "with_v1")]
