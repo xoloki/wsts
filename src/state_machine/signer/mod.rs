@@ -606,6 +606,22 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             }));
         }
 
+        // The key is computed over the signers in DkgEndBegin.  If we are not one of them, the
+        // coordinator did not accept us into this round, and we take no part in its key: we
+        // compute no key shares and do not mark DKG as completed.
+        if !signer_ids_set.contains(&self.signer_id) {
+            warn!(
+                signer_id = %self.signer_id,
+                dkg_id = %self.dkg_id,
+                "signer_id not in DkgEndBegin, not completing DKG"
+            );
+            return Ok(Message::DkgEnd(DkgEnd {
+                dkg_id: self.dkg_id,
+                signer_id: self.signer_id,
+                status: DkgStatus::Failure(DkgFailure::BadState),
+            }));
+        }
+
         for signer_id in &signer_ids_set {
             if let Some(shares) = self.dkg_public_shares.get(signer_id) {
                 if shares.comms.is_empty() {
@@ -2108,5 +2124,87 @@ pub mod test {
             matches!(dkg_end.status, DkgStatus::Failure(_)),
             "Expected DkgStatus::Failure"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn signer_left_out_of_dkg_end_begin_does_not_complete_v1() {
+        signer_left_out_of_dkg_end_begin_does_not_complete::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn signer_left_out_of_dkg_end_begin_does_not_complete_v2() {
+        signer_left_out_of_dkg_end_begin_does_not_complete::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// The key is computed over the signers listed in DkgEndBegin.  A signer the coordinator left
+    /// out of that list is not part of the round: it must not compute key shares from the other
+    /// signers' polynomials, and it must not consider DKG completed.
+    fn signer_left_out_of_dkg_end_begin_does_not_complete<
+        Aggregator: crate::traits::Aggregator,
+        SignerType: SignerTrait,
+    >() {
+        use crate::state_machine::coordinator::{
+            frost::Coordinator as FrostCoordinator,
+            test::{feedback_messages, setup},
+            Coordinator as CoordinatorTrait,
+        };
+
+        let (mut coordinators, mut signers) =
+            setup::<FrostCoordinator<Aggregator>, SignerType>(10, 2);
+        let mut rng = create_rng();
+        let left_out: u32 = 0;
+        let included: u32 = 1;
+
+        // Run DKG up to the message that fixes the set of signers the key is computed over
+        let begin = coordinators[0].start_dkg_round(None).unwrap();
+        let mut outbound = vec![begin];
+        for _ in 0..4 {
+            let (next, results) = feedback_messages(&mut coordinators, &mut signers, &outbound);
+            assert!(results.is_empty(), "{results:?}");
+            outbound = next;
+        }
+        assert_eq!(outbound.len(), 1);
+        let mut end_begin = outbound[0].clone();
+        let Message::DkgEndBegin(ref mut msg) = end_begin.msg else {
+            panic!("expected DkgEndBegin, got {:?}", end_begin.msg);
+        };
+        assert!(msg.signer_ids.contains(&left_out));
+
+        // A coordinator that leaves one signer out of the final set; dkg_threshold is still met
+        msg.signer_ids.retain(|id| *id != left_out);
+
+        // A signer that is in the list accepts this message and completes, so nothing else
+        // about it is at fault
+        let signer = &mut signers[included as usize];
+        assert_eq!(signer.signer_id, included);
+        let replies = signer
+            .process_inbound_messages(std::slice::from_ref(&end_begin), &mut rng)
+            .unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            matches!(&replies[0].msg, Message::DkgEnd(dkg_end) if matches!(dkg_end.status, DkgStatus::Success)),
+            "a listed signer must complete: {:?}",
+            replies[0].msg
+        );
+        assert!(signer.dkg_completed);
+
+        // The signer that was left out does not
+        let signer = &mut signers[left_out as usize];
+        assert_eq!(signer.signer_id, left_out);
+        let replies = signer
+            .process_inbound_messages(std::slice::from_ref(&end_begin), &mut rng)
+            .unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            matches!(&replies[0].msg, Message::DkgEnd(dkg_end) if matches!(dkg_end.status, DkgStatus::Failure(_))),
+            "a signer left out of DkgEndBegin must not report success: {:?}",
+            replies[0].msg
+        );
+        assert!(
+            !signer.dkg_completed,
+            "a signer left out of DkgEndBegin must not complete DKG"
+        );
+        assert_eq!(signer.state, SignerState::Idle);
     }
 }
