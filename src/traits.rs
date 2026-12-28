@@ -14,6 +14,11 @@ use crate::{
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 /// The saved state required to reconstruct a party
+///
+/// This includes the party's current private nonce.  A party loaded from it signs with that nonce
+/// until `gen_nonces` is called.  So loading a state whose nonce has already been signed with, or
+/// signing with two parties loaded from one state, uses the nonce twice.  Signature shares made
+/// with one nonce for different signing requests can reveal the party's private keys.
 pub struct PartyState {
     /// The party's private polynomial
     pub polynomial: Option<Polynomial<Scalar>>,
@@ -61,6 +66,8 @@ pub trait Signer: Clone + Debug + PartialEq {
     ) -> Self;
 
     /// Load a signer from the previously saved `state`
+    ///
+    /// The loaded signer holds the nonces it had when the state was saved; see [`PartyState`].
     fn load(state: &SignerState) -> Self;
 
     /// Save the state required to reconstruct the party

@@ -115,6 +115,24 @@ pub enum Error {
 }
 
 /// The saved state required to reconstruct a signer
+///
+/// # Restoring a saved state can reuse a nonce
+///
+/// The state includes the signer's current private nonce, inside `signer`.  A nonce must go into
+/// one signature share and no more: shares made with the same nonce for different signing
+/// requests can reveal the signer's key shares.
+///
+/// A running [`Signer`] makes a nonce for each `NonceRequest`, signs with it once, and replaces it.
+/// A saved state does not change.  If it was saved while the signer was in [`State::SignGather`],
+/// that is after a `NonceResponse` and before the signature share that uses its nonce, then every
+/// signer loaded from it will sign one `SignatureShareRequest` with that same nonce.  That is a
+/// reuse if the state is loaded more than once, or if the signer it was saved from went on to sign.
+///
+/// An application that restores signers must therefore save the state after every message the
+/// signer processes and before it sends the replies, and must never run two signers from one saved
+/// state.  If it cannot guarantee that for a state in [`State::SignGather`], it can set `state` to
+/// [`State::Idle`] before loading it.  The loaded signer then ignores the signature share request
+/// of the round in progress and makes a new nonce at the next `NonceRequest`.
 #[derive(Clone)]
 pub struct SavedState {
     /// current DKG round ID
@@ -375,7 +393,10 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         })
     }
 
-    /// Load a coordinator from the previously saved `state`
+    /// Load a signer from the previously saved `state`
+    ///
+    /// The loaded signer holds the nonce it had when the state was saved.  See [`SavedState`] for
+    /// when loading a state reuses a nonce, and how to avoid it.
     pub fn load(state: &SavedState) -> Self {
         Self {
             dkg_id: state.dkg_id,
@@ -409,7 +430,10 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         }
     }
 
-    /// Save the state required to reconstruct the coordinator
+    /// Save the state required to reconstruct the signer
+    ///
+    /// The state includes the signer's current private nonce.  See [`SavedState`] before restoring
+    /// a signer from a state that is not the latest one saved.
     pub fn save(&self) -> SavedState {
         SavedState {
             dkg_id: self.dkg_id,
@@ -1580,6 +1604,106 @@ pub mod test {
     };
 
     use hashbrown::HashSet;
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn saved_sign_gather_state_set_to_idle_makes_a_new_nonce_v1() {
+        saved_sign_gather_state_set_to_idle_makes_a_new_nonce::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn saved_sign_gather_state_set_to_idle_makes_a_new_nonce_v2() {
+        saved_sign_gather_state_set_to_idle_makes_a_new_nonce::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// What the documentation of `SavedState` says about a state saved between a nonce response
+    /// and the signature share that uses it: a signer loaded from it signs with the saved nonce,
+    /// and with `state` set back to `Idle` it does not, and makes a new nonce instead.
+    fn saved_sign_gather_state_set_to_idle_makes_a_new_nonce<
+        Aggregator: crate::traits::Aggregator,
+        SignerType: SignerTrait,
+    >() {
+        use crate::net::SignatureType;
+        use crate::state_machine::coordinator::{
+            frost::Coordinator as FrostCoordinator, test::run_dkg, Coordinator as CoordinatorTrait,
+        };
+
+        let mut rng = create_rng();
+        let (mut coordinators, mut signers) =
+            run_dkg::<FrostCoordinator<Aggregator>, SignerType>(5, 2);
+        coordinators.truncate(1);
+
+        // Every signer answers the nonce request and waits for the signature share request, which
+        // the coordinator sends once it has the last answer
+        let nonce_request = coordinators[0]
+            .start_signing_round(b"message", SignatureType::Frost, None)
+            .unwrap();
+        let mut saved = None;
+        let mut share_request = None;
+        for signer in signers.iter_mut() {
+            let replies = signer
+                .process_inbound_messages(std::slice::from_ref(&nonce_request), &mut rng)
+                .unwrap();
+            assert_eq!(replies.len(), 1);
+            if signer.signer_id == 0 {
+                saved = Some(signer.save());
+            }
+            let (outbound, result) = coordinators[0].process(&replies[0]).unwrap();
+            assert!(result.is_none(), "{result:?}");
+            if outbound.is_some() {
+                share_request = outbound;
+            }
+        }
+        let mut saved = saved.expect("signer 0 exists");
+        assert_eq!(saved.state, SignerState::SignGather);
+        let share_request = share_request.expect("the coordinator has every nonce");
+        let Message::SignatureShareRequest(request) = &share_request.msg else {
+            panic!(
+                "expected a SignatureShareRequest, got {:?}",
+                share_request.msg
+            );
+        };
+        let saved_nonces = request
+            .nonce_responses
+            .iter()
+            .find(|response| response.signer_id == 0)
+            .expect("signer 0 is in the signing set")
+            .nonces
+            .clone();
+
+        // Loaded as saved, the signer answers this request, so it signs with the saved nonce
+        let mut as_saved = Signer::<SignerType>::load(&saved);
+        let replies = as_saved
+            .process_inbound_messages(std::slice::from_ref(&share_request), &mut rng)
+            .unwrap();
+        assert!(
+            matches!(replies.as_slice(), [packet] if matches!(packet.msg, Message::SignatureShareResponse(_))),
+            "a signer loaded in SignGather signs: {replies:?}"
+        );
+
+        // Set back to Idle before loading, it ignores the same request
+        saved.state = SignerState::Idle;
+        let mut set_to_idle = Signer::<SignerType>::load(&saved);
+        let replies = set_to_idle
+            .process_inbound_messages(std::slice::from_ref(&share_request), &mut rng)
+            .unwrap();
+        assert!(
+            replies.is_empty(),
+            "a signer loaded in Idle must not sign: {replies:?}"
+        );
+
+        // and it makes a new nonce when the coordinator asks again
+        let replies = set_to_idle
+            .process_inbound_messages(std::slice::from_ref(&nonce_request), &mut rng)
+            .unwrap();
+        let [packet] = replies.as_slice() else {
+            panic!("expected one NonceResponse, got {replies:?}");
+        };
+        let Message::NonceResponse(response) = &packet.msg else {
+            panic!("expected a NonceResponse, got {:?}", packet.msg);
+        };
+        assert_ne!(response.nonces, saved_nonces);
+    }
 
     #[test]
     #[cfg(feature = "with_v1")]
