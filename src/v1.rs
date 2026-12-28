@@ -7,7 +7,9 @@ use rand_core::{CryptoRng, RngCore};
 use tracing::warn;
 
 use crate::{
-    common::{check_public_shares, Nonce, PolyCommitment, PublicNonce, Signature, SignatureShare},
+    common::{
+        check_party_public_shares, Nonce, PolyCommitment, PublicNonce, Signature, SignatureShare,
+    },
     compute,
     curve::{
         point::{Point, G},
@@ -150,7 +152,9 @@ impl Party {
         }
     }
 
-    /// Compute this party's share of the group secret key
+    /// Compute this party's share of the group secret key.  The parties in `public_shares` are the
+    /// group; private shares from a party with no public share are not part of the key: they are
+    /// neither checked nor summed.
     pub fn compute_secret(
         &mut self,
         private_shares: HashMap<u32, Scalar>,
@@ -163,7 +167,7 @@ impl Party {
         let threshold: usize = self.threshold.try_into()?;
         let mut bad_ids = Vec::new(); //: Vec<u32> = polys
         for (i, comm) in public_shares.iter() {
-            if !check_public_shares(comm, threshold, ctx) {
+            if !check_party_public_shares(*i, comm, threshold, ctx) {
                 bad_ids.push(*i);
             } else {
                 self.group_key += comm.poly[0];
@@ -191,14 +195,22 @@ impl Party {
         // we could implement a MultiMultCopy trait that allows us to do the multiplication inline,
         // at the cost of many copies, or use large amounts of memory and do a standard multimult.
         // Or we could just verify each set of public and private shares separately, using extra CPU
+
+        // The parties in public_shares are the group: the group key above is the sum of their
+        // commitments, so the private key below must be the sum of their shares and no others.
+        // private_shares can also hold shares from a party outside the group, e.g. one whose
+        // shares arrived but which was not accepted into the round.
         let mut bad_shares = Vec::new();
-        for (i, s) in private_shares.iter() {
-            if let Some(comm) = public_shares.get(i) {
+        for (i, comm) in public_shares.iter() {
+            if let Some(s) = private_shares.get(i) {
                 if s * G != compute::poly(&self.id(), &comm.poly)? {
                     bad_shares.push(*i);
                 }
             } else {
-                warn!("unable to check private share from {}: no corresponding public share, even though we checked for it above", i);
+                warn!(
+                    "no private share from {}, even though we checked for it above",
+                    i
+                );
             }
         }
 
@@ -206,7 +218,10 @@ impl Party {
             return Err(DkgError::BadPrivateShares(bad_shares));
         }
 
-        self.private_key = private_shares.values().sum();
+        self.private_key = public_shares
+            .keys()
+            .filter_map(|i| private_shares.get(i))
+            .sum();
         self.public_key = self.private_key * G;
 
         Ok(())
@@ -865,7 +880,9 @@ pub mod test_helpers {
 mod tests {
     use super::Scalar;
     use crate::traits;
-    use crate::traits::test_helpers::run_compute_secrets_missing_private_shares;
+    use crate::traits::test_helpers::{
+        run_compute_secrets_extra_private_shares, run_compute_secrets_missing_private_shares,
+    };
     use crate::traits::{Aggregator, Signer};
     use crate::util::create_rng;
     use crate::v1;
@@ -1004,6 +1021,12 @@ mod tests {
         run_compute_secrets_missing_private_shares::<v1::Signer>()
     }
 
+    #[test]
+    /// Private shares from a party outside the group must not be summed into the secrets
+    fn compute_secrets_extra_private_shares() {
+        run_compute_secrets_extra_private_shares::<v1::Signer>()
+    }
+
     #[allow(non_snake_case)]
     #[test]
     /// Run DKG and aggregator init with a bad polynomial length
@@ -1031,5 +1054,11 @@ mod tests {
 
         assert!(v1::Signer::validate_party_id(0, 1, &signer_key_ids));
         assert!(!v1::Signer::validate_party_id(0, 0, &signer_key_ids));
+    }
+
+    #[test]
+    /// A commitment whose proof was made by another party must be rejected during DKG
+    fn compute_secrets_copied_commitment() {
+        crate::traits::test_helpers::run_compute_secrets_copied_commitment::<v1::Signer>()
     }
 }

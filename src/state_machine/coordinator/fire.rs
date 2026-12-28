@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, time::Instant};
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    common::{check_public_shares, PolyCommitment, PublicNonce, Signature, SignatureShare},
+    common::{check_party_public_shares, PolyCommitment, PublicNonce, Signature, SignatureShare},
     compute,
     curve::{
         ecdsa,
@@ -481,6 +481,13 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         }
     }
 
+    /// Whether a signer may take part in signing: it finished the DKG round that made the key.  A
+    /// key installed with `set_key_and_party_polynomials` comes without a record of that round, so
+    /// there is nothing to refuse a signer by.
+    fn may_hold_key_share(&self, signer_id: u32) -> bool {
+        self.dkg_end_messages.is_empty() || self.dkg_end_messages.contains_key(&signer_id)
+    }
+
     /// Ask signers to send DKG public shares
     pub fn start_public_shares(&mut self) -> Result<Packet, Error> {
         self.dkg_public_shares.clear();
@@ -488,6 +495,10 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         self.dkg_public_shares_digest = Default::default();
         self.dkg_private_shares_digest = Default::default();
         self.dkg_private_shares_mismatched_signer_ids.clear();
+        // Left over from an earlier round these would make every new DkgPrivateShares look like a
+        // duplicate, and count signers from that round among the ones that finished this one.
+        self.dkg_private_shares.clear();
+        self.dkg_end_messages.clear();
         self.party_polynomials.clear();
         self.dkg_wait_signer_ids = (0..self.config.num_signers).collect();
         info!(
@@ -879,7 +890,8 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                                 };
                                 let mut bad_party_ids = Vec::new();
                                 for (party_id, comm) in &dkg_public_shares.comms {
-                                    if !check_public_shares(
+                                    if !check_party_public_shares(
+                                        *party_id,
                                         comm,
                                         threshold,
                                         &self.current_dkg_id.to_be_bytes(),
@@ -1070,7 +1082,12 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             .map_err(Error::TryFromInt)?;
         let mut bad_ids = Vec::new();
         for (party_id, comm) in &self.party_polynomials {
-            if !check_public_shares(comm, threshold, &self.current_dkg_id.to_be_bytes()) {
+            if !check_party_public_shares(
+                *party_id,
+                comm,
+                threshold,
+                &self.current_dkg_id.to_be_bytes(),
+            ) {
                 bad_ids.push(compute::id(*party_id));
             }
         }
@@ -1170,11 +1187,8 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             };
 
-            // check that the signer participated in the current DKG round
-            if !self
-                .dkg_end_messages
-                .contains_key(&nonce_response.signer_id)
-            {
+            // check that the signer participated in the DKG round that made this key
+            if !self.may_hold_key_share(nonce_response.signer_id) {
                 warn!(signer_id = %nonce_response.signer_id, "NonceResponse rejected: signer not a DKG participant");
                 return Ok(());
             }
@@ -1322,6 +1336,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             return Ok(());
         };
 
+        let may_hold_key_share = self.may_hold_key_share(sig_share_response.signer_id);
         let Some(response_info) = self.message_nonces.get_mut(&self.message) else {
             warn!(
                 "Sign round {} SignatureShareResponse for round {} from signer {} no message nonces entry",
@@ -1370,11 +1385,8 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             ));
         };
 
-        // check that the signer participated in the current DKG round
-        if !self
-            .dkg_end_messages
-            .contains_key(&sig_share_response.signer_id)
-        {
+        // check that the signer participated in the DKG round that made this key
+        if !may_hold_key_share {
             warn!(signer_id = %sig_share_response.signer_id, "SignatureShareResponse rejected: signer not a DKG participant");
             return Ok(());
         }
@@ -1750,13 +1762,14 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
         aggregate_key: Point,
         party_polynomials: Vec<(u32, PolyCommitment)>,
     ) -> Result<(), Error> {
+        // The aggregator indexes every polynomial up to the threshold
+        let threshold: usize = self.config.threshold.try_into()?;
         let mut computed_key = Point::default();
         let mut bad_poly_commitments = vec![];
         for (i, comm) in &party_polynomials {
-            if let Some(p) = comm.poly.first() {
-                computed_key += p;
-            } else {
-                bad_poly_commitments.push(compute::id(*i));
+            match comm.poly.first() {
+                Some(p) if comm.poly.len() == threshold => computed_key += p,
+                _ => bad_poly_commitments.push(compute::id(*i)),
             }
         }
         if !bad_poly_commitments.is_empty() {
@@ -1777,6 +1790,9 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
         }
         self.aggregate_public_key = Some(aggregate_key);
         self.party_polynomials = party_polynomials;
+        // This is not the key of the last DKG round run here, so who finished that round says
+        // nothing about who can sign now
+        self.dkg_end_messages.clear();
         Ok(())
     }
 
@@ -1839,6 +1855,12 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
         if self.aggregate_public_key.is_none() {
             return Err(Error::MissingAggregatePublicKey);
         }
+        // Nor without that key's polynomials.  A DKG round clears them when it starts and `reset`
+        // clears them too, while the aggregate key stays, so they can be missing.
+        self.can_move_to(&State::NonceRequest(signature_type))?;
+        if self.party_polynomials.is_empty() {
+            return Err(Error::MissingAggregatePublicKey);
+        }
         self.message = message.to_vec();
         if let Some(id) = sign_id {
             self.current_sign_id = id;
@@ -1873,6 +1895,28 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
 /// Test module for coordinator functionality
 pub mod test {
     use super::*;
+
+    /// Time out every coordinator's current stage immediately, and return what the first one
+    /// produced.
+    ///
+    /// The timeouts are switched on only for this one call.  The tests configure none, so a stage
+    /// they expect to complete can't time out however long the signers take (#256).
+    fn force_timeout<Aggregator: AggregatorTrait>(
+        coordinators: &mut [FireCoordinator<Aggregator>],
+    ) -> (Option<Packet>, Option<OperationResult>) {
+        let mut results = Vec::new();
+        for coordinator in coordinators.iter_mut() {
+            let config = coordinator.config.clone();
+            coordinator.config.dkg_public_timeout = Some(Duration::ZERO);
+            coordinator.config.dkg_private_timeout = Some(Duration::ZERO);
+            coordinator.config.dkg_end_timeout = Some(Duration::ZERO);
+            coordinator.config.nonce_timeout = Some(Duration::ZERO);
+            coordinator.config.sign_timeout = Some(Duration::ZERO);
+            results.push(coordinator.process_timeout().unwrap());
+            coordinator.config = config;
+        }
+        results.swap_remove(0)
+    }
     /// FIRE has always validated the commitments here, but nothing asserted it, so the check
     /// could have been refactored away silently. Twin of the FROST test added alongside it.
     fn dkg_end_gathered_rejects_bad_public_shares<
@@ -1903,7 +1947,7 @@ pub mod test {
             other => panic!("{case}: expected BadPolyCommitments, got {other:?}"),
         };
 
-        // Both halves of `check_public_shares` matter on this path, so pin both.
+        // Every part of the check matters on this path, so pin each one.
 
         // The proof of knowledge: a substituted constant term is what a rogue key contribution
         // looks like, and the proof no longer matches poly[0].
@@ -1930,7 +1974,7 @@ pub mod test {
                 .get_mut(&victim_signer_id)
                 .unwrap()
                 .comms;
-            comms[0].1 = honest_comm;
+            comms[0].1 = honest_comm.clone();
             comms[0].1.poly.pop();
         }
         assert_named(
@@ -1938,6 +1982,26 @@ pub mod test {
                 .dkg_end_gathered()
                 .expect_err("a commitment short of threshold coefficients must be rejected"),
             "short commitment",
+        );
+
+        // The party: another party's commitment is valid in itself, but not for this party.
+        let other_comm = coordinator
+            .dkg_public_shares
+            .iter()
+            .find(|(signer_id, _)| **signer_id != victim_signer_id)
+            .map(|(_, shares)| shares.comms[0].1.clone())
+            .unwrap();
+        coordinator
+            .dkg_public_shares
+            .get_mut(&victim_signer_id)
+            .unwrap()
+            .comms[0]
+            .1 = other_comm;
+        assert_named(
+            coordinator
+                .dkg_end_gathered()
+                .expect_err("another party's commitment must be rejected"),
+            "copied commitment",
         );
     }
 
@@ -1950,6 +2014,43 @@ pub mod test {
     #[test]
     fn dkg_end_gathered_rejects_bad_public_shares_v2() {
         dkg_end_gathered_rejects_bad_public_shares::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// The signers refuse a proof of knowledge copied from another party, and the coordinator
+    /// agrees with them: it blames the copier, not the signers that reported it.
+    fn copied_proof_of_knowledge<Aggregator: AggregatorTrait, SignerType: SignerTrait>() {
+        let (coordinator, results) =
+            crate::state_machine::coordinator::test::run_dkg_with_copied_proof::<
+                FireCoordinator<Aggregator>,
+                SignerType,
+            >();
+        let [OperationResult::DkgError(DkgError::DkgEndFailure {
+            reported_failures,
+            malicious_signers,
+        })] = results.as_slice()
+        else {
+            panic!("expected DkgEndFailure, got {results:?}");
+        };
+        assert_eq!(*malicious_signers, HashSet::from([1]));
+        assert_eq!(reported_failures.len(), 5);
+        for failure in reported_failures.values() {
+            assert!(
+                matches!(failure, DkgFailure::BadPublicShares(ids) if *ids == HashSet::from([1])),
+                "{failure:?}"
+            );
+        }
+        assert!(coordinator.aggregate_public_key.is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn copied_proof_of_knowledge_v1() {
+        copied_proof_of_knowledge::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn copied_proof_of_knowledge_v2() {
+        copied_proof_of_knowledge::<v2::Aggregator, v2::Signer>();
     }
 
     #[cfg(feature = "with_v1")]
@@ -1970,9 +2071,8 @@ pub mod test {
                     end_begin_digest_mismatch, equal_after_save_load, equivocating_private_shares,
                     equivocating_public_shares, feedback_messages, feedback_mutated_messages,
                     gen_nonces, invalid_nonce, new_coordinator, private_begin_digest_mismatch,
-                    run_dkg, run_dkg_sign, setup, setup_with_timeouts,
-                    sign_request_with_wrong_key_ids, start_dkg_round, start_signing_round,
-                    verify_packet_sigs,
+                    run_dkg, run_dkg_sign, setup, sign_request_with_wrong_key_ids, start_dkg_round,
+                    start_signing_round, verify_packet_sigs,
                 },
                 Config, Coordinator as CoordinatorTrait, State,
             },
@@ -1984,7 +2084,79 @@ pub mod test {
         v2,
     };
     use hashbrown::HashMap;
-    use std::{slice::from_ref, thread, time::Duration};
+    use std::{slice::from_ref, time::Duration};
+
+    /// A second DKG that leaves out a signer who finished the first one: the key must be computed
+    /// without that signer, whose DkgEnd from the first round says nothing about this one.
+    fn repeated_dkg_drops_absent_signer<Aggregator: AggregatorTrait, SignerType: SignerTrait>() {
+        let (mut coordinators, mut signers) =
+            run_dkg::<FireCoordinator<Aggregator>, SignerType>(10, 2);
+        coordinators.truncate(1);
+        let absent: u32 = 9;
+
+        let begin = coordinators[0].start_dkg_round(None).unwrap();
+        let (outbound, _) = feedback_messages(&mut coordinators, &mut signers, &[begin]);
+        let (outbound, _) = feedback_messages(&mut coordinators, &mut signers, &outbound);
+        assert!(matches!(outbound[0].msg, Message::DkgPrivateBegin(_)));
+
+        // The absent signer sends public shares, and then nothing more
+        let mut signers: Vec<_> = signers
+            .into_iter()
+            .filter(|signer| signer.signer_id != absent)
+            .collect();
+        let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &outbound);
+        assert!(outbound.is_empty() && results.is_empty());
+        assert_eq!(coordinators[0].state, State::DkgPrivateGather);
+
+        // The timeout is switched on only for this one call, so nothing depends on signer speed
+        coordinators[0].config.dkg_private_timeout = Some(Duration::ZERO);
+        let (done, result) = coordinators[0].process_timeout().unwrap();
+        coordinators[0].config.dkg_private_timeout = None;
+        assert!(result.is_none(), "{result:?}");
+        let done = done.expect("dkg_threshold is met without the absent signer");
+
+        let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &[done]);
+        assert!(results.is_empty(), "{results:?}");
+        let (_, results) = feedback_messages(&mut coordinators, &mut signers, &outbound);
+        assert!(
+            matches!(results.as_slice(), [OperationResult::Dkg(_)]),
+            "{results:?}"
+        );
+        crate::state_machine::coordinator::test::run_sign(
+            &mut coordinators,
+            &mut signers,
+            b"without the absent signer",
+            SignatureType::Frost,
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn repeated_dkg_drops_absent_signer_v1() {
+        repeated_dkg_drops_absent_signer::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn repeated_dkg_drops_absent_signer_v2() {
+        repeated_dkg_drops_absent_signer::<v2::Aggregator, v2::Signer>();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn repeated_dkg_v1() {
+        crate::state_machine::coordinator::test::repeated_dkg::<
+            FireCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn repeated_dkg_v2() {
+        crate::state_machine::coordinator::test::repeated_dkg::<
+            FireCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
 
     #[test]
     #[cfg(feature = "with_v1")]
@@ -2030,6 +2202,57 @@ pub mod test {
     fn start_dkg_round_v2() {
         start_dkg_round::<FireCoordinator<v2::Aggregator>>(None);
         start_dkg_round::<FireCoordinator<v2::Aggregator>>(Some(12345u64));
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn installed_key_signs_v1() {
+        crate::state_machine::coordinator::test::installed_key_signs::<
+            FireCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn installed_key_signs_v2() {
+        crate::state_machine::coordinator::test::installed_key_signs::<
+            FireCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn no_signing_without_polynomials_v1() {
+        crate::state_machine::coordinator::test::no_signing_without_polynomials::<
+            FireCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn no_signing_without_polynomials_v2() {
+        crate::state_machine::coordinator::test::no_signing_without_polynomials::<
+            FireCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn installed_polynomials_are_checked_v1() {
+        crate::state_machine::coordinator::test::installed_polynomials_are_checked::<
+            FireCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn installed_polynomials_are_checked_v2() {
+        crate::state_machine::coordinator::test::installed_polynomials_are_checked::<
+            FireCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
     }
 
     #[test]
@@ -2599,19 +2822,8 @@ pub mod test {
         num_signers: u32,
         keys_per_signer: u32,
     ) -> (Vec<FireCoordinator<Aggregator>>, Vec<Signer<SignerType>>) {
-        let timeout = Duration::from_millis(2048);
-        let expire = Duration::from_millis(2222);
         let (mut coordinators, signers) =
-            setup_with_timeouts::<FireCoordinator<Aggregator>, SignerType>(
-                num_signers,
-                keys_per_signer,
-                Some(timeout),
-                Some(timeout),
-                Some(timeout),
-                Some(timeout),
-                Some(timeout),
-                false,
-            );
+            setup::<FireCoordinator<Aggregator>, SignerType>(num_signers, keys_per_signer);
 
         // Start a DKG round where we will not allow all signers to recv DkgBegin, so they will not respond with DkgPublicShares
         let message = coordinators
@@ -2653,14 +2865,7 @@ pub mod test {
         assert!(operation_results.is_empty());
         assert_eq!(coordinators.first().unwrap().state, State::DkgPublicGather,);
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(expire);
-
-        let (outbound_messages, operation_results) = minimum_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_messages, operation_results) = force_timeout(&mut minimum_coordinators);
 
         assert!(outbound_messages.is_some());
         assert!(operation_results.is_none());
@@ -2703,18 +2908,8 @@ pub mod test {
         num_signers: u32,
         keys_per_signer: u32,
     ) -> (Vec<FireCoordinator<Aggregator>>, Vec<Signer<SignerType>>) {
-        let timeout = Duration::from_millis(2048);
-        let expire = Duration::from_millis(2222);
-        let (coordinators, signers) = setup_with_timeouts::<FireCoordinator<Aggregator>, SignerType>(
-            num_signers,
-            keys_per_signer,
-            Some(timeout),
-            Some(timeout),
-            Some(timeout),
-            Some(timeout),
-            Some(timeout),
-            false,
-        );
+        let (coordinators, signers) =
+            setup::<FireCoordinator<Aggregator>, SignerType>(num_signers, keys_per_signer);
 
         // Start a DKG round where we will not allow all signers to recv DkgBegin, so they will not respond with DkgPublicShares
 
@@ -2755,14 +2950,7 @@ pub mod test {
             State::DkgPublicGather,
         );
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(expire);
-
-        let (outbound_messages, operation_results) = minimum_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_messages, operation_results) = force_timeout(&mut minimum_coordinators);
 
         assert!(outbound_messages.is_some());
         assert!(operation_results.is_none());
@@ -2836,14 +3024,7 @@ pub mod test {
             State::DkgPrivateGather,
         );
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(expire);
-
-        let (outbound_message, operation_result) = minimum_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_message, operation_result) = force_timeout(&mut minimum_coordinators);
 
         assert!(outbound_message.is_some());
         assert!(operation_result.is_none());
@@ -2908,20 +3089,10 @@ pub mod test {
     }
 
     fn insufficient_signers_dkg<Aggregator: AggregatorTrait, Signer: SignerTrait>() {
-        let timeout = Duration::from_millis(2048);
-        let expire = Duration::from_millis(2222);
         let num_signers = 10;
         let keys_per_signer = 2;
-        let (coordinators, signers) = setup_with_timeouts::<FireCoordinator<Aggregator>, Signer>(
-            num_signers,
-            keys_per_signer,
-            Some(timeout),
-            Some(timeout),
-            Some(timeout),
-            Some(timeout),
-            Some(timeout),
-            false,
-        );
+        let (coordinators, signers) =
+            setup::<FireCoordinator<Aggregator>, Signer>(num_signers, keys_per_signer);
 
         // Start a DKG round where we will not allow all signers to recv DkgBegin, so they will not respond with DkgPublicShares
 
@@ -2966,14 +3137,7 @@ pub mod test {
             assert_eq!(coordinator.state, State::DkgPublicGather);
         }
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(expire);
-
-        let (outbound_message, operation_result) = insufficient_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_message, operation_result) = force_timeout(&mut insufficient_coordinators);
 
         assert!(outbound_message.is_none());
         assert!(operation_result.is_some());
@@ -3050,14 +3214,7 @@ pub mod test {
             State::DkgPrivateGather,
         );
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(expire);
-
-        let (outbound_message, operation_result) = insufficient_coordinator
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_message, operation_result) = force_timeout(&mut insufficient_coordinator);
 
         assert!(outbound_message.is_none());
         assert!(operation_result.is_some());
@@ -3675,16 +3832,7 @@ pub mod test {
         let num_signers = 5;
         let keys_per_signer = 2;
         let (mut coordinators, mut signers) =
-            setup_with_timeouts::<FireCoordinator<Aggregator>, Signer>(
-                num_signers,
-                keys_per_signer,
-                None,
-                None,
-                None,
-                Some(Duration::from_millis(128)),
-                Some(Duration::from_millis(128)),
-                false,
-            );
+            setup::<FireCoordinator<Aggregator>, Signer>(num_signers, keys_per_signer);
         let config = coordinators.first().unwrap().get_config();
 
         // We have started a dkg round
@@ -3800,14 +3948,7 @@ pub mod test {
 
         assert!(outbound_messages.is_empty());
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(Duration::from_millis(256));
-
-        let (outbound_message, operation_result) = insufficient_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_message, operation_result) = force_timeout(&mut insufficient_coordinators);
 
         assert!(outbound_message.is_none());
         assert!(operation_result.is_some());
@@ -3871,14 +4012,7 @@ pub mod test {
             assert_eq!(coordinator.state, State::SigShareGather(signature_type));
         }
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(Duration::from_millis(256));
-
-        let (outbound_message, operation_result) = insufficient_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_message, operation_result) = force_timeout(&mut insufficient_coordinators);
 
         assert!(outbound_message.is_some());
         assert!(operation_result.is_none());
@@ -3922,14 +4056,7 @@ pub mod test {
             assert_eq!(coordinator.state, State::SigShareGather(signature_type));
         }
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(Duration::from_millis(256));
-
-        let (outbound_message, operation_result) = insufficient_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_message, operation_result) = force_timeout(&mut insufficient_coordinators);
 
         assert!(outbound_message.is_none());
         assert!(operation_result.is_some());
@@ -4533,5 +4660,165 @@ pub mod test {
                 >(4, 2)
             },
         );
+    }
+
+    /// The key shares must be summed over the accepted set and nothing else.
+    ///
+    /// A signer whose DkgPrivateShares reach the other signers but not the coordinator is left out
+    /// of the accepted set when the coordinator stops waiting for it.  The other signers have
+    /// already decrypted its shares by then.  If they sum them, the round "succeeds" with key
+    /// shares that do not match the group key: nothing can be signed, and the share check blames
+    /// the honest signers.
+    ///
+    /// With `undecryptable` the late shares are also corrupt.  A signer outside the accepted set
+    /// must not be able to fail the round that way either: the coordinator holds no shares from
+    /// it, so it marks whoever reports them as malicious.
+    fn late_private_shares_stay_out_of_the_key<
+        Aggregator: AggregatorTrait,
+        SignerType: SignerTrait,
+    >(
+        undecryptable: bool,
+    ) {
+        // No timeouts are configured.  The one this test needs is forced below, so nothing here
+        // depends on how long the signers take.
+        let (mut coordinators, mut signers) =
+            setup::<FireCoordinator<Aggregator>, SignerType>(10, 2);
+        coordinators.truncate(1);
+        let mut rng = create_rng();
+        let late: u32 = 9;
+
+        let begin = coordinators[0].start_dkg_round(None).unwrap();
+        let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &[begin]);
+        assert!(results.is_empty(), "{results:?}");
+        assert_eq!(outbound.len(), 1);
+        assert!(matches!(outbound[0].msg, Message::DkgPublicSharesDone(_)));
+        let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &outbound);
+        assert!(results.is_empty(), "{results:?}");
+        assert_eq!(outbound.len(), 1);
+        assert!(matches!(outbound[0].msg, Message::DkgPrivateBegin(_)));
+        let private_begin = outbound[0].clone();
+
+        // Every signer answers DkgPrivateBegin with its DkgPrivateShares
+        let mut share_packets = Vec::new();
+        for signer in signers.iter_mut() {
+            share_packets.extend(
+                signer
+                    .process_inbound_messages(from_ref(&private_begin), &mut rng)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(share_packets.len(), signers.len());
+        let is_late = |packet: &Packet| matches!(&packet.msg, Message::DkgPrivateShares(m) if m.signer_id == late);
+
+        // All of them reach every signer, the late signer's included
+        for signer in signers.iter_mut() {
+            for packet in &share_packets {
+                let mut packet = packet.clone();
+                if undecryptable && is_late(&packet) {
+                    if let Message::DkgPrivateShares(ref mut shares) = packet.msg {
+                        for (_party_id, encrypted) in shares.shares.iter_mut() {
+                            for bytes in encrypted.values_mut() {
+                                // flip a bit of the ciphertext so that it no longer authenticates
+                                *bytes.last_mut().unwrap() ^= 1;
+                            }
+                        }
+                    }
+                }
+                let outbound = signer
+                    .process_inbound_messages(from_ref(&packet), &mut rng)
+                    .unwrap();
+                assert!(outbound.is_empty());
+            }
+        }
+        // Without these the test would pass for the wrong reason
+        for signer in signers.iter().filter(|s| s.signer_id != late) {
+            assert!(
+                signer.dkg_private_shares.contains_key(&late),
+                "the late signer's shares must have reached signer {}",
+                signer.signer_id
+            );
+            assert_eq!(
+                signer.invalid_private_shares.contains_key(&late),
+                undecryptable,
+                "signer {} must hold an invalid share from the late signer exactly when its shares were corrupted",
+                signer.signer_id
+            );
+        }
+
+        // But the coordinator never sees the late signer's shares
+        for packet in share_packets.iter().filter(|packet| !is_late(packet)) {
+            let (outbound, result) = coordinators[0].process(packet).unwrap();
+            assert!(outbound.is_none() && result.is_none());
+        }
+        assert_eq!(coordinators[0].state, State::DkgPrivateGather);
+
+        // The coordinator stops waiting.  The timeout is switched on only for this one call.
+        coordinators[0].config.dkg_private_timeout = Some(Duration::ZERO);
+        let (done, result) = coordinators[0].process_timeout().unwrap();
+        coordinators[0].config.dkg_private_timeout = None;
+        assert!(result.is_none(), "{result:?}");
+        let done = done.expect("dkg_threshold is met without the late signer");
+        let Message::DkgPrivateSharesDone(ref done_msg) = done.msg else {
+            panic!("expected DkgPrivateSharesDone, got {:?}", done.msg);
+        };
+        assert_eq!(done_msg.signer_ids.len(), signers.len() - 1);
+        assert!(!done_msg.signer_ids.contains(&late));
+
+        // Acks, then DkgEndBegin, then every accepted signer's DkgEnd
+        let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &[done]);
+        assert!(results.is_empty(), "{results:?}");
+        assert_eq!(outbound.len(), 1);
+        assert!(matches!(outbound[0].msg, Message::DkgEndBegin(_)));
+        let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &outbound);
+        assert!(outbound.is_empty());
+        let key = match results.as_slice() {
+            [OperationResult::Dkg(key)] => *key,
+            other => panic!("DKG over the accepted set must complete, got {other:?}"),
+        };
+
+        // The key shares the accepted signers hold must be shares of that key
+        let msg = b"late private shares";
+        let request = coordinators[0]
+            .start_signing_round(msg, SignatureType::Frost, None)
+            .unwrap();
+        let mut pending = vec![request];
+        let mut signature = None;
+        for _ in 0..4 {
+            if pending.is_empty() {
+                break;
+            }
+            let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &pending);
+            for result in results {
+                match result {
+                    OperationResult::Sign(sig) => signature = Some(sig),
+                    other => panic!("signing under the new key failed: {other:?}"),
+                }
+            }
+            pending = outbound;
+        }
+        let signature = signature.expect("the signing round must produce a signature");
+        assert!(signature.verify(&key, msg));
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn late_private_shares_stay_out_of_the_key_v1() {
+        late_private_shares_stay_out_of_the_key::<v1::Aggregator, v1::Signer>(false);
+    }
+
+    #[test]
+    fn late_private_shares_stay_out_of_the_key_v2() {
+        late_private_shares_stay_out_of_the_key::<v2::Aggregator, v2::Signer>(false);
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn undecryptable_late_private_shares_do_not_fail_dkg_v1() {
+        late_private_shares_stay_out_of_the_key::<v1::Aggregator, v1::Signer>(true);
+    }
+
+    #[test]
+    fn undecryptable_late_private_shares_do_not_fail_dkg_v2() {
+        late_private_shares_stay_out_of_the_key::<v2::Aggregator, v2::Signer>(true);
     }
 }

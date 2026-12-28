@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 
 use crate::{
-    compute::challenge,
+    compute::{self, challenge},
     curve::{
         point::{Point, G},
         scalar::Scalar,
@@ -320,6 +320,20 @@ pub fn validate_key_id(key_id: u32, num_keys: u32) -> bool {
 /// Check that the PolyCommitment is properly signed and has the correct degree polynomial
 pub fn check_public_shares(poly_comm: &PolyCommitment, threshold: usize, ctx: &[u8]) -> bool {
     poly_comm.poly.len() == threshold && poly_comm.verify(ctx)
+}
+
+/// Check a polynomial commitment that was sent as the commitment of `party_id`.
+///
+/// The proof of knowledge names the party that made it, and `check_public_shares` verifies it for
+/// whichever party that is.  It must be `party_id`, or a party could present someone else's
+/// constant term and proof as its own, and so prove nothing about what it knows.
+pub(crate) fn check_party_public_shares(
+    party_id: u32,
+    poly_comm: &PolyCommitment,
+    threshold: usize,
+    ctx: &[u8],
+) -> bool {
+    poly_comm.id.id == compute::id(party_id) && check_public_shares(poly_comm, threshold, ctx)
 }
 
 /// An implementation of p256k1's MultiMult trait that allows fast checking of DKG private shares

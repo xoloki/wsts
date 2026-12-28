@@ -14,6 +14,11 @@ use crate::{
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 /// The saved state required to reconstruct a party
+///
+/// This includes the party's current private nonce.  A party loaded from it signs with that nonce
+/// until `gen_nonces` is called.  So loading a state whose nonce has already been signed with, or
+/// signing with two parties loaded from one state, uses the nonce twice.  Signature shares made
+/// with one nonce for different signing requests can reveal the party's private keys.
 pub struct PartyState {
     /// The party's private polynomial
     pub polynomial: Option<Polynomial<Scalar>>,
@@ -61,6 +66,8 @@ pub trait Signer: Clone + Debug + PartialEq {
     ) -> Self;
 
     /// Load a signer from the previously saved `state`
+    ///
+    /// The loaded signer holds the nonces it had when the state was saved; see [`PartyState`].
     fn load(state: &SignerState) -> Self;
 
     /// Save the state required to reconstruct the party
@@ -91,7 +98,8 @@ pub trait Signer: Clone + Debug + PartialEq {
     /// Get all private shares for this signer
     fn get_shares(&self) -> HashMap<u32, HashMap<u32, Scalar>>;
 
-    /// Compute all secrets for this signer
+    /// Compute all secrets for this signer.  The parties in `polys` are the group: `shares` from
+    /// a party with no commitment in `polys` must be ignored, not summed.
     fn compute_secrets(
         &mut self,
         shares: &HashMap<u32, HashMap<u32, Scalar>>,
@@ -303,6 +311,68 @@ pub mod test_helpers {
         }
     }
 
+    /// Run compute secrets with private shares from a signer that has no public shares.  The
+    /// public shares are the group, so such a signer's private shares must not become part of
+    /// anyone's secret: the result has to be the same as if they had never arrived.
+    pub fn run_compute_secrets_extra_private_shares<Signer: super::Signer>() {
+        let num_keys: u32 = 10;
+        let num_signers: u32 = 4;
+        let threshold: u32 = 7;
+        let signer_ids: Vec<Vec<u32>> = vec![vec![1, 2, 3], vec![4, 5], vec![6, 7, 8], vec![9, 10]];
+        let mut rng = create_rng();
+        let ctx = 0u64.to_be_bytes();
+        let mut signers: Vec<Signer> = signer_ids
+            .iter()
+            .enumerate()
+            .map(|(id, ids)| {
+                Signer::new(
+                    id.try_into().unwrap(),
+                    ids,
+                    num_signers,
+                    num_keys,
+                    threshold,
+                    &mut rng,
+                )
+            })
+            .collect();
+
+        // Every signer sent private shares, but the last signer is not part of the group
+        let mut private_shares = HashMap::new();
+        for signer in signers.iter() {
+            for (party_id, party_shares) in signer.get_shares() {
+                private_shares.insert(party_id, party_shares);
+            }
+        }
+        let outsider = signers.pop().unwrap();
+        let public_shares: HashMap<u32, PolyCommitment> = signers
+            .iter()
+            .flat_map(|s| s.get_poly_commitments(&ctx, &mut rng))
+            .map(|comm| (comm.id.id.get_u32(), comm))
+            .collect();
+        let mut group_private_shares = private_shares.clone();
+        for party_id in outsider.get_shares().keys() {
+            assert!(!public_shares.contains_key(party_id));
+            assert!(group_private_shares.remove(party_id).is_some());
+        }
+
+        let mut expected = signers.clone();
+        for signer in expected.iter_mut() {
+            signer
+                .compute_secrets(&group_private_shares, &public_shares, &ctx)
+                .expect("the group's own shares must be accepted");
+        }
+        for signer in signers.iter_mut() {
+            signer
+                .compute_secrets(&private_shares, &public_shares, &ctx)
+                .expect("private shares from outside the group must be ignored, not fail");
+        }
+
+        assert_eq!(
+            signers, expected,
+            "private shares from a signer with no public shares changed the computed secrets"
+        );
+    }
+
     /// Check that bad polynomial lengths are properly caught as errors during DKG
     pub fn bad_polynomial_length<Signer: super::Signer, F: Fn(u32) -> u32>(func: F) {
         let num_keys: u32 = 10;
@@ -338,6 +408,43 @@ pub mod test_helpers {
 
         if dkg(&mut signers, &mut rng).is_ok() {
             panic!("DKG should have failed")
+        }
+    }
+
+    /// Run compute secrets with one party's commitment, and its proof, filed under another party
+    pub fn run_compute_secrets_copied_commitment<Signer: super::Signer>() {
+        let mut rng = create_rng();
+        let ctx = 0u64.to_be_bytes();
+        let key_ids: [&[u32]; 3] = [&[1, 2], &[3], &[4, 5]];
+        let mut signers: Vec<Signer> = (0u32..)
+            .zip(key_ids)
+            .map(|(id, ids)| Signer::new(id, ids, 3, 5, 3, &mut rng))
+            .collect();
+        let private_shares: HashMap<_, _> = signers.iter().flat_map(|s| s.get_shares()).collect();
+        let mut public_shares: HashMap<u32, PolyCommitment> = signers
+            .iter()
+            .flat_map(|s| s.get_poly_commitments(&ctx, &mut rng))
+            .map(|comm| (comm.id.id.get_u32(), comm))
+            .collect();
+        for signer in signers.iter_mut() {
+            signer
+                .compute_secrets(&private_shares, &public_shares, &ctx)
+                .expect("every party's own commitment must be accepted");
+        }
+
+        // Party 1 and party 2 exist in v1 and in v2
+        public_shares.insert(2, public_shares[&1].clone());
+        for signer in signers.iter_mut() {
+            let errors = signer
+                .compute_secrets(&private_shares, &public_shares, &ctx)
+                .expect_err("a copied commitment must be rejected");
+            assert!(!errors.is_empty());
+            for error in errors.values() {
+                assert!(
+                    matches!(error, DkgError::BadPublicShares(ids) if *ids == [2]),
+                    "{error:?}"
+                );
+            }
         }
     }
 

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use tracing::{debug, info, warn};
 
 use crate::{
-    common::{check_public_shares, PolyCommitment, PublicNonce, Signature, SignatureShare},
+    common::{check_party_public_shares, PolyCommitment, PublicNonce, Signature, SignatureShare},
     compute,
     curve::{ecdsa, point::Point},
     errors::AggregatorError,
@@ -284,6 +284,13 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         }
     }
 
+    /// Whether a signer may take part in signing: it finished the DKG round that made the key.  A
+    /// key installed with `set_key_and_party_polynomials` comes without a record of that round, so
+    /// there is nothing to refuse a signer by.
+    fn may_hold_key_share(&self, signer_id: u32) -> bool {
+        self.dkg_end_messages.is_empty() || self.dkg_end_messages.contains_key(&signer_id)
+    }
+
     /// Ask signers to send DKG public shares
     pub fn start_public_shares(&mut self) -> Result<Packet, Error> {
         self.dkg_public_shares.clear();
@@ -291,6 +298,10 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         self.dkg_public_shares_digest = Default::default();
         self.dkg_private_shares_digest = Default::default();
         self.dkg_private_shares_mismatched_signer_ids.clear();
+        // Left over from an earlier round these would make every new DkgPrivateShares look like a
+        // duplicate, and count signers from that round among the ones that finished this one.
+        self.dkg_private_shares.clear();
+        self.dkg_end_messages.clear();
         self.party_polynomials.clear();
         self.ids_to_await = (0..self.config.num_signers).collect();
         info!(
@@ -380,19 +391,22 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             }
 
-            // Validate before caching anything. These commitments are cached here, at receipt,
-            // and a round that later fails leaves the cache in place: nothing clears it and the
-            // previous round's aggregate key persists. A malformed commitment that got this far
-            // would then be indexed by `aggregator.init` during share aggregation, which reads
-            // poly[i] for i < threshold and panics on a short or empty vector. Rejecting the
-            // whole message keeps that out of the cache entirely.
+            // Validate before caching anything, and refuse the whole message if any commitment is
+            // malformed.  `party_polynomials` is not filled here but in `dkg_end_gathered`, when
+            // the round has succeeded: until then the aggregate key is still the previous round's,
+            // and signing must not pair that key with this round's polynomials.
             let threshold: usize = self
                 .config
                 .threshold
                 .try_into()
                 .map_err(Error::TryFromInt)?;
             for (party_id, comm) in &dkg_public_shares.comms {
-                if !check_public_shares(comm, threshold, &self.current_dkg_id.to_be_bytes()) {
+                if !check_party_public_shares(
+                    *party_id,
+                    comm,
+                    threshold,
+                    &self.current_dkg_id.to_be_bytes(),
+                ) {
                     warn!(
                         signer_id = %dkg_public_shares.signer_id,
                         %party_id,
@@ -410,9 +424,6 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
 
             self.dkg_public_shares
                 .insert(dkg_public_shares.signer_id, dkg_public_shares.clone());
-            for (party_id, comm) in &dkg_public_shares.comms {
-                self.party_polynomials.insert(*party_id, comm.clone());
-            }
 
             debug!(
                 dkg_id = %dkg_public_shares.dkg_id,
@@ -667,7 +678,12 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             .map_err(Error::TryFromInt)?;
         let mut bad_ids = Vec::new();
         for (party_id, comm) in &self.party_polynomials {
-            if !check_public_shares(comm, threshold, &self.current_dkg_id.to_be_bytes()) {
+            if !check_party_public_shares(
+                *party_id,
+                comm,
+                threshold,
+                &self.current_dkg_id.to_be_bytes(),
+            ) {
                 bad_ids.push(compute::id(*party_id));
             }
         }
@@ -750,11 +766,8 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             };
 
-            // check that the signer participated in the current DKG round
-            if !self
-                .dkg_end_messages
-                .contains_key(&nonce_response.signer_id)
-            {
+            // check that the signer participated in the DKG round that made this key
+            if !self.may_hold_key_share(nonce_response.signer_id) {
                 warn!(signer_id = %nonce_response.signer_id, "NonceResponse rejected: signer not a DKG participant");
                 return Ok(());
             }
@@ -892,11 +905,8 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             };
 
-            // check that the signer participated in the current DKG round
-            if !self
-                .dkg_end_messages
-                .contains_key(&sig_share_response.signer_id)
-            {
+            // check that the signer participated in the DKG round that made this key
+            if !self.may_hold_key_share(sig_share_response.signer_id) {
                 warn!(signer_id = %sig_share_response.signer_id, "SignatureShareResponse rejected: signer not a DKG participant");
                 return Ok(());
             }
@@ -1221,9 +1231,21 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
         aggregate_key: Point,
         party_polynomials: Vec<(u32, PolyCommitment)>,
     ) -> Result<(), Error> {
-        let computed_key = party_polynomials
-            .iter()
-            .fold(Point::default(), |s, (_, comm)| s + comm.poly[0]);
+        // The aggregator indexes every polynomial up to the threshold
+        let threshold: usize = self.config.threshold.try_into()?;
+        let mut computed_key = Point::default();
+        let mut bad_poly_commitments = vec![];
+        for (i, comm) in &party_polynomials {
+            match comm.poly.first() {
+                Some(p) if comm.poly.len() == threshold => computed_key += p,
+                _ => bad_poly_commitments.push(compute::id(*i)),
+            }
+        }
+        if !bad_poly_commitments.is_empty() {
+            return Err(Error::Aggregator(AggregatorError::BadPolyCommitments(
+                bad_poly_commitments,
+            )));
+        }
         if computed_key != aggregate_key {
             return Err(Error::AggregateKeyPolynomialMismatch(
                 computed_key,
@@ -1237,6 +1259,9 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
         }
         self.aggregate_public_key = Some(aggregate_key);
         self.party_polynomials = party_polynomials;
+        // This is not the key of the last DKG round run here, so who finished that round says
+        // nothing about who can sign now
+        self.dkg_end_messages.clear();
         Ok(())
     }
 
@@ -1291,6 +1316,12 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
         if self.aggregate_public_key.is_none() {
             return Err(Error::MissingAggregatePublicKey);
         }
+        // Nor without that key's polynomials.  A DKG round clears them when it starts and `reset`
+        // clears them too, while the aggregate key stays, so they can be missing.
+        self.can_move_to(&State::NonceRequest(signature_type))?;
+        if self.party_polynomials.is_empty() {
+            return Err(Error::MissingAggregatePublicKey);
+        }
         self.message = message.to_vec();
         if let Some(id) = sign_id {
             self.current_sign_id = id;
@@ -1324,9 +1355,9 @@ pub mod test {
     #[test]
     #[cfg(feature = "with_v1")]
     fn held_key_survives_a_malformed_rekey_v1() {
-        // False until #249/#250 let a restored coordinator complete a signing round; the
-        // assertion that matters here is that it does not panic. Flip this to `assert!(signed)`
-        // with those issues.
+        // False until #249 lets the coordinator sign under a held key after a failed round; what
+        // matters here is that signing is refused cleanly. Flip this to `assert!(signed)` with
+        // that issue.
         let _signed_is_false_until_249 =
             crate::state_machine::coordinator::test::held_key_survives_a_malformed_rekey::<
                 FrostCoordinator<v1::Aggregator>,
@@ -1336,9 +1367,9 @@ pub mod test {
 
     #[test]
     fn held_key_survives_a_malformed_rekey_v2() {
-        // False until #249/#250 let a restored coordinator complete a signing round; the
-        // assertion that matters here is that it does not panic. Flip this to `assert!(signed)`
-        // with those issues.
+        // False until #249 lets the coordinator sign under a held key after a failed round; what
+        // matters here is that signing is refused cleanly. Flip this to `assert!(signed)` with
+        // that issue.
         let _signed_is_false_until_249 =
             crate::state_machine::coordinator::test::held_key_survives_a_malformed_rekey::<
                 FrostCoordinator<v2::Aggregator>,
@@ -1418,9 +1449,8 @@ pub mod test {
             pending = next;
         }
 
-        // The malformed message is refused at receipt, so nothing it carried is cached. Before
-        // the receipt-time check, the coordinator held an empty-poly commitment here, and a
-        // round that later reached share aggregation would index it and panic.
+        // A malformed commitment must never reach the map that share aggregation indexes, which
+        // is filled only when a round succeeds.
         assert!(
             coordinators[0]
                 .party_polynomials
@@ -1428,13 +1458,19 @@ pub mod test {
                 .all(|comm| comm.poly.len() == coordinators[0].config.threshold as usize),
             "a malformed commitment must never be cached"
         );
+        // That map is empty here, so it can't show that the message was refused at receipt.  What
+        // shows it is the error above, and that the message was not stored.
+        assert!(
+            !coordinators[0].dkg_public_shares.contains_key(&0),
+            "a malformed DkgPublicShares message must not be stored"
+        );
 
-        // And the application may ask for a signature under the still-valid previous key
-        // without the coordinator dying. Either outcome is fine; a panic is not.
+        // And the application may ask for a signature without the coordinator dying.  The round
+        // cleared the previous key's polynomials when it started, so the answer is an error.
         let result = coordinators[0].start_signing_round(b"msg", SignatureType::Frost, None);
         assert!(
-            result.is_ok() || matches!(result, Err(Error::BadStateChange(_))),
-            "signing after a failed round must not panic; got {result:?}"
+            matches!(result, Err(Error::MissingAggregatePublicKey)),
+            "signing after a failed round must be refused; got {result:?}"
         );
     }
 
@@ -1480,7 +1516,7 @@ pub mod test {
             other => panic!("{case}: expected BadPolyCommitments, got {other:?}"),
         };
 
-        // Both halves of `check_public_shares` matter on this path, so pin both.
+        // Every part of the check matters on this path, so pin each one.
 
         // The proof of knowledge: a substituted constant term is what a rogue key contribution
         // looks like, and the proof no longer matches poly[0].
@@ -1507,7 +1543,7 @@ pub mod test {
                 .get_mut(&victim_signer_id)
                 .unwrap()
                 .comms;
-            comms[0].1 = honest_comm;
+            comms[0].1 = honest_comm.clone();
             comms[0].1.poly.pop();
         }
         assert_named(
@@ -1515,6 +1551,26 @@ pub mod test {
                 .dkg_end_gathered()
                 .expect_err("a commitment short of threshold coefficients must be rejected"),
             "short commitment",
+        );
+
+        // The party: another party's commitment is valid in itself, but not for this party.
+        let other_comm = coordinator
+            .dkg_public_shares
+            .iter()
+            .find(|(signer_id, _)| **signer_id != victim_signer_id)
+            .map(|(_, shares)| shares.comms[0].1.clone())
+            .unwrap();
+        coordinator
+            .dkg_public_shares
+            .get_mut(&victim_signer_id)
+            .unwrap()
+            .comms[0]
+            .1 = other_comm;
+        assert_named(
+            coordinator
+                .dkg_end_gathered()
+                .expect_err("another party's commitment must be rejected"),
+            "copied commitment",
         );
     }
 
@@ -1527,6 +1583,39 @@ pub mod test {
     #[test]
     fn dkg_end_gathered_rejects_bad_public_shares_v2() {
         dkg_end_gathered_rejects_bad_public_shares::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// A proof of knowledge copied from another party is refused at receipt, and the round fails
+    /// naming its sender
+    fn copied_proof_of_knowledge<Aggregator: AggregatorTrait, SignerType: SignerTrait>() {
+        let (coordinator, results) =
+            crate::state_machine::coordinator::test::run_dkg_with_copied_proof::<
+                FrostCoordinator<Aggregator>,
+                SignerType,
+            >();
+        assert!(
+            matches!(
+                results[..],
+                [OperationResult::DkgError(DkgError::DkgPublicSharesInvalid(
+                    1
+                ))]
+            ),
+            "{results:?}"
+        );
+        assert_eq!(coordinator.state, State::Idle);
+        assert!(!coordinator.dkg_public_shares.contains_key(&1));
+        assert!(coordinator.aggregate_public_key.is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn copied_proof_of_knowledge_v1() {
+        copied_proof_of_knowledge::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn copied_proof_of_knowledge_v2() {
+        copied_proof_of_knowledge::<v2::Aggregator, v2::Signer>();
     }
 
     #[cfg(feature = "with_v1")]
@@ -1555,6 +1644,23 @@ pub mod test {
         util::create_rng,
         v2,
     };
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn repeated_dkg_v1() {
+        crate::state_machine::coordinator::test::repeated_dkg::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn repeated_dkg_v2() {
+        crate::state_machine::coordinator::test::repeated_dkg::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
 
     #[test]
     #[cfg(feature = "with_v1")]
@@ -1600,6 +1706,57 @@ pub mod test {
     fn start_dkg_round_v2() {
         start_dkg_round::<FrostCoordinator<v2::Aggregator>>(None);
         start_dkg_round::<FrostCoordinator<v2::Aggregator>>(Some(12345u64));
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn installed_key_signs_v1() {
+        crate::state_machine::coordinator::test::installed_key_signs::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn installed_key_signs_v2() {
+        crate::state_machine::coordinator::test::installed_key_signs::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn no_signing_without_polynomials_v1() {
+        crate::state_machine::coordinator::test::no_signing_without_polynomials::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn no_signing_without_polynomials_v2() {
+        crate::state_machine::coordinator::test::no_signing_without_polynomials::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn installed_polynomials_are_checked_v1() {
+        crate::state_machine::coordinator::test::installed_polynomials_are_checked::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn installed_polynomials_are_checked_v2() {
+        crate::state_machine::coordinator::test::installed_polynomials_are_checked::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
     }
 
     #[test]
@@ -1699,7 +1856,7 @@ pub mod test {
                 0,
                 PolyCommitment {
                     id: ID::new(
-                        &Scalar::from(1u32),
+                        &Scalar::from(0u32),
                         &secret,
                         &coordinator.current_dkg_id.to_be_bytes(),
                         &mut rng,
