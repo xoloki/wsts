@@ -1760,6 +1760,28 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
 /// Test module for coordinator functionality
 pub mod test {
     use super::*;
+
+    /// Time out every coordinator's current stage immediately, and return what the first one
+    /// produced.
+    ///
+    /// The timeouts are switched on only for this one call.  The tests configure none, so a stage
+    /// they expect to complete can't time out however long the signers take (#256).
+    fn force_timeout<Aggregator: AggregatorTrait>(
+        coordinators: &mut [FireCoordinator<Aggregator>],
+    ) -> (Option<Packet>, Option<OperationResult>) {
+        let mut results = Vec::new();
+        for coordinator in coordinators.iter_mut() {
+            let config = coordinator.config.clone();
+            coordinator.config.dkg_public_timeout = Some(Duration::ZERO);
+            coordinator.config.dkg_private_timeout = Some(Duration::ZERO);
+            coordinator.config.dkg_end_timeout = Some(Duration::ZERO);
+            coordinator.config.nonce_timeout = Some(Duration::ZERO);
+            coordinator.config.sign_timeout = Some(Duration::ZERO);
+            results.push(coordinator.process_timeout().unwrap());
+            coordinator.config = config;
+        }
+        results.swap_remove(0)
+    }
     /// FIRE has always validated the commitments here, but nothing asserted it, so the check
     /// could have been refactored away silently. Twin of the FROST test added alongside it.
     fn dkg_end_gathered_rejects_bad_public_shares<
@@ -1856,8 +1878,8 @@ pub mod test {
                     coordinator_state_machine, empty_private_shares, empty_public_shares,
                     equal_after_save_load, feedback_messages, feedback_mutated_messages,
                     gen_nonces, invalid_nonce, new_coordinator, run_dkg, run_dkg_sign, setup,
-                    setup_with_timeouts, sign_request_with_wrong_key_ids, start_dkg_round,
-                    start_signing_round, verify_packet_sigs,
+                    sign_request_with_wrong_key_ids, start_dkg_round, start_signing_round,
+                    verify_packet_sigs,
                 },
                 Config, Coordinator as CoordinatorTrait, State,
             },
@@ -1869,7 +1891,7 @@ pub mod test {
         v2,
     };
     use hashbrown::HashMap;
-    use std::{slice::from_ref, thread, time::Duration};
+    use std::{slice::from_ref, time::Duration};
 
     #[test]
     #[cfg(feature = "with_v1")]
@@ -2484,19 +2506,8 @@ pub mod test {
         num_signers: u32,
         keys_per_signer: u32,
     ) -> (Vec<FireCoordinator<Aggregator>>, Vec<Signer<SignerType>>) {
-        let timeout = Duration::from_millis(2048);
-        let expire = Duration::from_millis(2222);
         let (mut coordinators, signers) =
-            setup_with_timeouts::<FireCoordinator<Aggregator>, SignerType>(
-                num_signers,
-                keys_per_signer,
-                Some(timeout),
-                Some(timeout),
-                Some(timeout),
-                Some(timeout),
-                Some(timeout),
-                false,
-            );
+            setup::<FireCoordinator<Aggregator>, SignerType>(num_signers, keys_per_signer);
 
         // Start a DKG round where we will not allow all signers to recv DkgBegin, so they will not respond with DkgPublicShares
         let message = coordinators
@@ -2538,14 +2549,7 @@ pub mod test {
         assert!(operation_results.is_empty());
         assert_eq!(coordinators.first().unwrap().state, State::DkgPublicGather,);
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(expire);
-
-        let (outbound_messages, operation_results) = minimum_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_messages, operation_results) = force_timeout(&mut minimum_coordinators);
 
         assert!(outbound_messages.is_some());
         assert!(operation_results.is_none());
@@ -2588,18 +2592,8 @@ pub mod test {
         num_signers: u32,
         keys_per_signer: u32,
     ) -> (Vec<FireCoordinator<Aggregator>>, Vec<Signer<SignerType>>) {
-        let timeout = Duration::from_millis(2048);
-        let expire = Duration::from_millis(2222);
-        let (coordinators, signers) = setup_with_timeouts::<FireCoordinator<Aggregator>, SignerType>(
-            num_signers,
-            keys_per_signer,
-            Some(timeout),
-            Some(timeout),
-            Some(timeout),
-            Some(timeout),
-            Some(timeout),
-            false,
-        );
+        let (coordinators, signers) =
+            setup::<FireCoordinator<Aggregator>, SignerType>(num_signers, keys_per_signer);
 
         // Start a DKG round where we will not allow all signers to recv DkgBegin, so they will not respond with DkgPublicShares
 
@@ -2640,14 +2634,7 @@ pub mod test {
             State::DkgPublicGather,
         );
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(expire);
-
-        let (outbound_messages, operation_results) = minimum_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_messages, operation_results) = force_timeout(&mut minimum_coordinators);
 
         assert!(outbound_messages.is_some());
         assert!(operation_results.is_none());
@@ -2721,14 +2708,7 @@ pub mod test {
             State::DkgPrivateGather,
         );
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(expire);
-
-        let (outbound_message, operation_result) = minimum_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_message, operation_result) = force_timeout(&mut minimum_coordinators);
 
         assert!(outbound_message.is_some());
         assert!(operation_result.is_none());
@@ -2793,20 +2773,10 @@ pub mod test {
     }
 
     fn insufficient_signers_dkg<Aggregator: AggregatorTrait, Signer: SignerTrait>() {
-        let timeout = Duration::from_millis(2048);
-        let expire = Duration::from_millis(2222);
         let num_signers = 10;
         let keys_per_signer = 2;
-        let (coordinators, signers) = setup_with_timeouts::<FireCoordinator<Aggregator>, Signer>(
-            num_signers,
-            keys_per_signer,
-            Some(timeout),
-            Some(timeout),
-            Some(timeout),
-            Some(timeout),
-            Some(timeout),
-            false,
-        );
+        let (coordinators, signers) =
+            setup::<FireCoordinator<Aggregator>, Signer>(num_signers, keys_per_signer);
 
         // Start a DKG round where we will not allow all signers to recv DkgBegin, so they will not respond with DkgPublicShares
 
@@ -2851,14 +2821,7 @@ pub mod test {
             assert_eq!(coordinator.state, State::DkgPublicGather);
         }
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(expire);
-
-        let (outbound_message, operation_result) = insufficient_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_message, operation_result) = force_timeout(&mut insufficient_coordinators);
 
         assert!(outbound_message.is_none());
         assert!(operation_result.is_some());
@@ -2935,14 +2898,7 @@ pub mod test {
             State::DkgPrivateGather,
         );
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(expire);
-
-        let (outbound_message, operation_result) = insufficient_coordinator
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_message, operation_result) = force_timeout(&mut insufficient_coordinator);
 
         assert!(outbound_message.is_none());
         assert!(operation_result.is_some());
@@ -3560,16 +3516,7 @@ pub mod test {
         let num_signers = 5;
         let keys_per_signer = 2;
         let (mut coordinators, mut signers) =
-            setup_with_timeouts::<FireCoordinator<Aggregator>, Signer>(
-                num_signers,
-                keys_per_signer,
-                None,
-                None,
-                None,
-                Some(Duration::from_millis(128)),
-                Some(Duration::from_millis(128)),
-                false,
-            );
+            setup::<FireCoordinator<Aggregator>, Signer>(num_signers, keys_per_signer);
         let config = coordinators.first().unwrap().get_config();
 
         // We have started a dkg round
@@ -3685,14 +3632,7 @@ pub mod test {
 
         assert!(outbound_messages.is_empty());
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(Duration::from_millis(256));
-
-        let (outbound_message, operation_result) = insufficient_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_message, operation_result) = force_timeout(&mut insufficient_coordinators);
 
         assert!(outbound_message.is_none());
         assert!(operation_result.is_some());
@@ -3756,14 +3696,7 @@ pub mod test {
             assert_eq!(coordinator.state, State::SigShareGather(signature_type));
         }
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(Duration::from_millis(256));
-
-        let (outbound_message, operation_result) = insufficient_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_message, operation_result) = force_timeout(&mut insufficient_coordinators);
 
         assert!(outbound_message.is_some());
         assert!(operation_result.is_none());
@@ -3807,14 +3740,7 @@ pub mod test {
             assert_eq!(coordinator.state, State::SigShareGather(signature_type));
         }
 
-        // Sleep long enough to hit the timeout
-        thread::sleep(Duration::from_millis(256));
-
-        let (outbound_message, operation_result) = insufficient_coordinators
-            .first_mut()
-            .unwrap()
-            .process_timeout()
-            .unwrap();
+        let (outbound_message, operation_result) = force_timeout(&mut insufficient_coordinators);
 
         assert!(outbound_message.is_none());
         assert!(operation_result.is_some());
