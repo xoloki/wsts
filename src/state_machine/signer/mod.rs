@@ -9,8 +9,8 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     common::{
-        check_public_shares, validate_key_id, validate_signer_id, PolyCommitment, PublicNonce,
-        TupleProof,
+        check_party_public_shares, validate_key_id, validate_signer_id, PolyCommitment,
+        PublicNonce, TupleProof,
     },
     curve::{
         ecdsa,
@@ -116,6 +116,24 @@ pub enum Error {
 }
 
 /// The saved state required to reconstruct a signer
+///
+/// # Restoring a saved state can reuse a nonce
+///
+/// The state includes the signer's current private nonce, inside `signer`.  A nonce must go into
+/// one signature share and no more: shares made with the same nonce for different signing
+/// requests can reveal the signer's key shares.
+///
+/// A running [`Signer`] makes a nonce for each `NonceRequest`, signs with it once, and replaces it.
+/// A saved state does not change.  If it was saved while the signer was in [`State::SignGather`],
+/// that is after a `NonceResponse` and before the signature share that uses its nonce, then every
+/// signer loaded from it will sign one `SignatureShareRequest` with that same nonce.  That is a
+/// reuse if the state is loaded more than once, or if the signer it was saved from went on to sign.
+///
+/// An application that restores signers must therefore save the state after every message the
+/// signer processes and before it sends the replies, and must never run two signers from one saved
+/// state.  If it cannot guarantee that for a state in [`State::SignGather`], it can set `state` to
+/// [`State::Idle`] before loading it.  The loaded signer then ignores the signature share request
+/// of the round in progress and makes a new nonce at the next `NonceRequest`.
 #[derive(Clone)]
 pub struct SavedState {
     /// current DKG round ID
@@ -376,7 +394,10 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         })
     }
 
-    /// Load a coordinator from the previously saved `state`
+    /// Load a signer from the previously saved `state`
+    ///
+    /// The loaded signer holds the nonce it had when the state was saved.  See [`SavedState`] for
+    /// when loading a state reuses a nonce, and how to avoid it.
     pub fn load(state: &SavedState) -> Self {
         Self {
             dkg_id: state.dkg_id,
@@ -410,7 +431,10 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         }
     }
 
-    /// Save the state required to reconstruct the coordinator
+    /// Save the state required to reconstruct the signer
+    ///
+    /// The state includes the signer's current private nonce.  See [`SavedState`] before restoring
+    /// a signer from a state that is not the latest one saved.
     pub fn save(&self) -> SavedState {
         SavedState {
             dkg_id: self.dkg_id,
@@ -623,13 +647,34 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             }));
         }
 
+        // The key is computed over the signers in DkgEndBegin.  If we are not one of them, the
+        // coordinator did not accept us into this round, and we take no part in its key: we
+        // compute no key shares and do not mark DKG as completed.
+        if !signer_ids_set.contains(&self.signer_id) {
+            warn!(
+                signer_id = %self.signer_id,
+                dkg_id = %self.dkg_id,
+                "signer_id not in DkgEndBegin, not completing DKG"
+            );
+            return Ok(Message::DkgEnd(DkgEnd {
+                dkg_id: self.dkg_id,
+                signer_id: self.signer_id,
+                status: DkgStatus::Failure(DkgFailure::BadState),
+            }));
+        }
+
         for signer_id in &signer_ids_set {
             if let Some(shares) = self.dkg_public_shares.get(signer_id) {
                 if shares.comms.is_empty() {
                     missing_public_shares.insert(*signer_id);
                 } else {
                     for (party_id, comm) in shares.comms.iter() {
-                        if !check_public_shares(comm, threshold, &self.dkg_id.to_be_bytes()) {
+                        if !check_party_public_shares(
+                            *party_id,
+                            comm,
+                            threshold,
+                            &self.dkg_id.to_be_bytes(),
+                        ) {
                             bad_public_shares.insert(*signer_id);
                         } else {
                             self.commitments.insert(*party_id, comm.clone());
@@ -683,7 +728,19 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             }));
         }
 
-        let dkg_end = if self.invalid_private_shares.is_empty() {
+        // Only the signers in DkgEndBegin take part in this key.  We can hold private shares from
+        // a signer the coordinator did not accept, if they reached us before the accepted set did.
+        // compute_secrets leaves such shares out of the key because the signer has no commitment
+        // in self.commitments, and an undecryptable share from it is not a reason to fail the
+        // round: reporting it would accuse a signer the coordinator holds no shares from.
+        let invalid_private_shares: HashMap<u32, BadPrivateShare> = self
+            .invalid_private_shares
+            .iter()
+            .filter(|(signer_id, _)| signer_ids_set.contains(*signer_id))
+            .map(|(signer_id, bad_share)| (*signer_id, bad_share.clone()))
+            .collect();
+
+        let dkg_end = if invalid_private_shares.is_empty() {
             match self.signer.compute_secrets(
                 &self.decrypted_shares,
                 &self.commitments,
@@ -728,9 +785,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             DkgEnd {
                 dkg_id: self.dkg_id,
                 signer_id: self.signer_id,
-                status: DkgStatus::Failure(DkgFailure::BadPrivateShares(
-                    self.invalid_private_shares.clone(),
-                )),
+                status: DkgStatus::Failure(DkgFailure::BadPrivateShares(invalid_private_shares)),
             }
         };
 
@@ -1627,6 +1682,106 @@ pub mod test {
 
     #[test]
     #[cfg(feature = "with_v1")]
+    fn saved_sign_gather_state_set_to_idle_makes_a_new_nonce_v1() {
+        saved_sign_gather_state_set_to_idle_makes_a_new_nonce::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn saved_sign_gather_state_set_to_idle_makes_a_new_nonce_v2() {
+        saved_sign_gather_state_set_to_idle_makes_a_new_nonce::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// What the documentation of `SavedState` says about a state saved between a nonce response
+    /// and the signature share that uses it: a signer loaded from it signs with the saved nonce,
+    /// and with `state` set back to `Idle` it does not, and makes a new nonce instead.
+    fn saved_sign_gather_state_set_to_idle_makes_a_new_nonce<
+        Aggregator: crate::traits::Aggregator,
+        SignerType: SignerTrait,
+    >() {
+        use crate::net::SignatureType;
+        use crate::state_machine::coordinator::{
+            frost::Coordinator as FrostCoordinator, test::run_dkg, Coordinator as CoordinatorTrait,
+        };
+
+        let mut rng = create_rng();
+        let (mut coordinators, mut signers) =
+            run_dkg::<FrostCoordinator<Aggregator>, SignerType>(5, 2);
+        coordinators.truncate(1);
+
+        // Every signer answers the nonce request and waits for the signature share request, which
+        // the coordinator sends once it has the last answer
+        let nonce_request = coordinators[0]
+            .start_signing_round(b"message", SignatureType::Frost, None)
+            .unwrap();
+        let mut saved = None;
+        let mut share_request = None;
+        for signer in signers.iter_mut() {
+            let replies = signer
+                .process_inbound_messages(std::slice::from_ref(&nonce_request), &mut rng)
+                .unwrap();
+            assert_eq!(replies.len(), 1);
+            if signer.signer_id == 0 {
+                saved = Some(signer.save());
+            }
+            let (outbound, result) = coordinators[0].process(&replies[0]).unwrap();
+            assert!(result.is_none(), "{result:?}");
+            if outbound.is_some() {
+                share_request = outbound;
+            }
+        }
+        let mut saved = saved.expect("signer 0 exists");
+        assert_eq!(saved.state, SignerState::SignGather);
+        let share_request = share_request.expect("the coordinator has every nonce");
+        let Message::SignatureShareRequest(request) = &share_request.msg else {
+            panic!(
+                "expected a SignatureShareRequest, got {:?}",
+                share_request.msg
+            );
+        };
+        let saved_nonces = request
+            .nonce_responses
+            .iter()
+            .find(|response| response.signer_id == 0)
+            .expect("signer 0 is in the signing set")
+            .nonces
+            .clone();
+
+        // Loaded as saved, the signer answers this request, so it signs with the saved nonce
+        let mut as_saved = Signer::<SignerType>::load(&saved);
+        let replies = as_saved
+            .process_inbound_messages(std::slice::from_ref(&share_request), &mut rng)
+            .unwrap();
+        assert!(
+            matches!(replies.as_slice(), [packet] if matches!(packet.msg, Message::SignatureShareResponse(_))),
+            "a signer loaded in SignGather signs: {replies:?}"
+        );
+
+        // Set back to Idle before loading, it ignores the same request
+        saved.state = SignerState::Idle;
+        let mut set_to_idle = Signer::<SignerType>::load(&saved);
+        let replies = set_to_idle
+            .process_inbound_messages(std::slice::from_ref(&share_request), &mut rng)
+            .unwrap();
+        assert!(
+            replies.is_empty(),
+            "a signer loaded in Idle must not sign: {replies:?}"
+        );
+
+        // and it makes a new nonce when the coordinator asks again
+        let replies = set_to_idle
+            .process_inbound_messages(std::slice::from_ref(&nonce_request), &mut rng)
+            .unwrap();
+        let [packet] = replies.as_slice() else {
+            panic!("expected one NonceResponse, got {replies:?}");
+        };
+        let Message::NonceResponse(response) = &packet.msg else {
+            panic!("expected a NonceResponse, got {:?}", packet.msg);
+        };
+        assert_ne!(response.nonces, saved_nonces);
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
     fn bad_config_v1() {
         bad_config::<v1::Signer>();
     }
@@ -2144,5 +2299,87 @@ pub mod test {
             matches!(dkg_end.status, DkgStatus::Failure(_)),
             "Expected DkgStatus::Failure"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn signer_left_out_of_dkg_end_begin_does_not_complete_v1() {
+        signer_left_out_of_dkg_end_begin_does_not_complete::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn signer_left_out_of_dkg_end_begin_does_not_complete_v2() {
+        signer_left_out_of_dkg_end_begin_does_not_complete::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// The key is computed over the signers listed in DkgEndBegin.  A signer the coordinator left
+    /// out of that list is not part of the round: it must not compute key shares from the other
+    /// signers' polynomials, and it must not consider DKG completed.
+    fn signer_left_out_of_dkg_end_begin_does_not_complete<
+        Aggregator: crate::traits::Aggregator,
+        SignerType: SignerTrait,
+    >() {
+        use crate::state_machine::coordinator::{
+            frost::Coordinator as FrostCoordinator,
+            test::{feedback_messages, setup},
+            Coordinator as CoordinatorTrait,
+        };
+
+        let (mut coordinators, mut signers) =
+            setup::<FrostCoordinator<Aggregator>, SignerType>(10, 2);
+        let mut rng = create_rng();
+        let left_out: u32 = 0;
+        let included: u32 = 1;
+
+        // Run DKG up to the message that fixes the set of signers the key is computed over
+        let begin = coordinators[0].start_dkg_round(None).unwrap();
+        let mut outbound = vec![begin];
+        for _ in 0..4 {
+            let (next, results) = feedback_messages(&mut coordinators, &mut signers, &outbound);
+            assert!(results.is_empty(), "{results:?}");
+            outbound = next;
+        }
+        assert_eq!(outbound.len(), 1);
+        let mut end_begin = outbound[0].clone();
+        let Message::DkgEndBegin(ref mut msg) = end_begin.msg else {
+            panic!("expected DkgEndBegin, got {:?}", end_begin.msg);
+        };
+        assert!(msg.signer_ids.contains(&left_out));
+
+        // A coordinator that leaves one signer out of the final set; dkg_threshold is still met
+        msg.signer_ids.retain(|id| *id != left_out);
+
+        // A signer that is in the list accepts this message and completes, so nothing else
+        // about it is at fault
+        let signer = &mut signers[included as usize];
+        assert_eq!(signer.signer_id, included);
+        let replies = signer
+            .process_inbound_messages(std::slice::from_ref(&end_begin), &mut rng)
+            .unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            matches!(&replies[0].msg, Message::DkgEnd(dkg_end) if matches!(dkg_end.status, DkgStatus::Success)),
+            "a listed signer must complete: {:?}",
+            replies[0].msg
+        );
+        assert!(signer.dkg_completed);
+
+        // The signer that was left out does not
+        let signer = &mut signers[left_out as usize];
+        assert_eq!(signer.signer_id, left_out);
+        let replies = signer
+            .process_inbound_messages(std::slice::from_ref(&end_begin), &mut rng)
+            .unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            matches!(&replies[0].msg, Message::DkgEnd(dkg_end) if matches!(dkg_end.status, DkgStatus::Failure(_))),
+            "a signer left out of DkgEndBegin must not report success: {:?}",
+            replies[0].msg
+        );
+        assert!(
+            !signer.dkg_completed,
+            "a signer left out of DkgEndBegin must not complete DKG"
+        );
+        assert_eq!(signer.state, SignerState::Idle);
     }
 }

@@ -349,7 +349,12 @@ pub trait Coordinator: Clone + Debug + PartialEq + StateMachine<State, Error> {
     /// Set the coordinator public key
     fn set_coordinator_public_key(&mut self, key: Option<ecdsa::PublicKey>);
 
-    /// Initialize Coordinator from partial saved state
+    /// Install a key made elsewhere, so that this coordinator can sign under it without having run
+    /// the DKG.  `current_dkg_id` must also be the ID of the DKG round that made the key, or the
+    /// signers will ignore the requests.
+    ///
+    /// The coordinator does not learn which signers took part in that DKG, so it does not refuse
+    /// answers from one that did not; such a signer can make a signing round fail.
     fn set_key_and_party_polynomials(
         &mut self,
         aggregate_key: Point,
@@ -406,7 +411,7 @@ pub mod test {
     use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
     use crate::{
-        common::SignatureShare,
+        common::{PolyCommitment, SignatureShare},
         compute,
         curve::{ecdsa, point::Point, point::G, scalar::Scalar},
         errors::AggregatorError,
@@ -583,12 +588,140 @@ pub mod test {
         assert_eq!(coordinator.get_state(), State::DkgPublicGather);
     }
 
+    /// A new coordinator that holds the key `other` holds, installed and not from a DKG of its own
+    fn with_installed_key<Coordinator: CoordinatorTrait>(other: &Coordinator) -> Coordinator {
+        let other = other.save();
+        let mut state = Coordinator::new(other.config.clone()).save();
+        state.current_dkg_id = other.current_dkg_id;
+        let mut coordinator = Coordinator::load(&state);
+        coordinator
+            .set_key_and_party_polynomials(
+                other.aggregate_public_key.unwrap(),
+                other.party_polynomials.into_iter().collect(),
+            )
+            .unwrap();
+        coordinator
+    }
+
+    /// A coordinator that is given its key must be able to sign under it
+    pub fn installed_key_signs<Coordinator: CoordinatorTrait, SignerType: SignerTrait>() {
+        let (coordinators, mut signers) = run_dkg::<Coordinator, SignerType>(5, 2);
+        let mut fresh = [with_installed_key(&coordinators[0])];
+
+        // One that still has the record of its own DKG round when a key is installed
+        let mut installed_over = coordinators[1].clone();
+        let state = installed_over.save();
+        assert!(!state.dkg_end_messages.is_empty());
+        installed_over
+            .set_key_and_party_polynomials(
+                state.aggregate_public_key.unwrap(),
+                state.party_polynomials.into_iter().collect(),
+            )
+            .unwrap();
+        assert!(
+            installed_over.save().dkg_end_messages.is_empty(),
+            "installing a key must clear the record of the round run before it"
+        );
+
+        // One that has run a DKG and then lost its polynomials, given its key back
+        let mut reused = coordinators[1].clone();
+        let state = reused.save();
+        assert!(!state.dkg_end_messages.is_empty());
+        reused.reset();
+        reused
+            .set_key_and_party_polynomials(
+                state.aggregate_public_key.unwrap(),
+                state.party_polynomials.into_iter().collect(),
+            )
+            .unwrap();
+        let mut reused = [reused];
+
+        for signature_type in [
+            SignatureType::Frost,
+            SignatureType::Schnorr,
+            SignatureType::Taproot(None),
+        ] {
+            run_sign(&mut fresh, &mut signers, b"installed", signature_type);
+            run_sign(&mut reused, &mut signers, b"installed", signature_type);
+        }
+    }
+
+    /// The aggregate key outlives the polynomials it goes with when a DKG round starts and when
+    /// the coordinator is reset.  Signing must be refused then: with no record of who has the key,
+    /// or with another round's polynomials, it would accuse honest signers or return a signature
+    /// that is not valid under the coordinator's own key.
+    pub fn no_signing_without_polynomials<
+        Coordinator: CoordinatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        let (coordinators, mut signers) = run_dkg::<Coordinator, SignerType>(5, 2);
+        let refused = |coordinator: &mut Coordinator| {
+            assert!(coordinator.get_aggregate_public_key().is_some());
+            let result = coordinator.start_signing_round(b"no", SignatureType::Frost, None);
+            assert!(
+                matches!(result, Err(Error::MissingAggregatePublicKey)),
+                "{result:?}"
+            );
+        };
+
+        let mut reset = coordinators[0].clone();
+        reset.reset();
+        refused(&mut reset);
+
+        // A second round, up to where the coordinator is waiting for the signers to finish it
+        let mut rekeying = [with_installed_key(&coordinators[0])];
+        let mut pending = vec![rekeying[0].start_dkg_round(None).unwrap()];
+        for _ in 0..4 {
+            (pending, _) = feedback_messages(&mut rekeying, &mut signers, &pending);
+        }
+        assert!(matches!(pending[0].msg, Message::DkgEndBegin(_)));
+        assert_eq!(rekeying[0].get_state(), State::DkgEndGather);
+        refused(&mut rekeying[0]);
+
+        // Which does not disturb the round
+        let (_, results) = feedback_messages(&mut rekeying, &mut signers, &pending);
+        assert!(
+            matches!(results.as_slice(), [OperationResult::Dkg(_)]),
+            "{results:?}"
+        );
+        run_sign(&mut rekeying, &mut signers, b"yes", SignatureType::Frost);
+    }
+
+    /// The aggregator indexes polynomials up to the threshold, so one of any other length must
+    /// be refused when the key is installed, and a short one not found by a panic when it signs
+    pub fn installed_polynomials_are_checked<
+        Coordinator: CoordinatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        let (coordinators, _) = run_dkg::<Coordinator, SignerType>(5, 2);
+        let state = coordinators[0].save();
+        let key = state.aggregate_public_key.unwrap();
+        let mut coordinator = Coordinator::new(state.config.clone());
+
+        let threshold = state.config.threshold as usize;
+        for len in [0, 1, threshold - 1, threshold + 1] {
+            let mut polys: Vec<_> = state.party_polynomials.clone().into_iter().collect();
+            let bad_id = compute::id(polys[0].0);
+            polys[0].1.poly.resize(len, G);
+            let result = coordinator.set_key_and_party_polynomials(key, polys);
+            assert!(
+                matches!(&result, Err(Error::Aggregator(AggregatorError::BadPolyCommitments(ids))) if *ids == [bad_id]),
+                "{len} coefficients: {result:?}"
+            );
+            assert!(coordinator.get_aggregate_public_key().is_none());
+        }
+    }
+
     pub fn start_signing_round<Coordinator: CoordinatorTrait>(sign_id: Option<u64>) {
         let mut rng = create_rng();
         let config = Config::new(10, 40, 28, Scalar::random(&mut rng));
         let mut coordinator = Coordinator::new(config);
 
-        coordinator.set_aggregate_public_key(Some(Point::new()));
+        let poly: Vec<Point> = (0..28).map(|_| Scalar::random(&mut rng) * G).collect();
+        let id = schnorr::ID::new(&Scalar::from(1), &Scalar::random(&mut rng), &[], &mut rng);
+        coordinator
+            .set_key_and_party_polynomials(poly[0], vec![(1, PolyCommitment { id, poly })])
+            .unwrap();
 
         let msg = "It was many and many a year ago, in a kingdom by the sea"
             .as_bytes()
@@ -838,7 +971,14 @@ pub mod test {
         Ok((messages, results))
     }
 
-    /// The GHSA-whwx-jj37-4gg5 panic, reproduced in the configuration that makes it reachable.
+    /// What is left of the GHSA-whwx-jj37-4gg5 reproduction.
+    ///
+    /// Until #269 this test reached `aggregator.init` with a malformed commitment, and panicked on
+    /// a tree without the check at receipt. Since #269 the coordinator refuses to sign once a
+    /// re-keying round has cleared the key's polynomials, so the test now pins that refusal, and
+    /// that the held key is left alone. It becomes a reproduction again when #249 keeps the
+    /// polynomials across a failed round. It must then be checked again with the check at receipt
+    /// disabled.
     ///
     /// The 15.0.1 test guards the cache: a malformed commitment never enters
     /// `party_polynomials`. Its "no panic" assertion, however, passed for the wrong reason with
@@ -846,19 +986,19 @@ pub mod test {
     /// `aggregator.init` was reached. Two preconditions have to be written as code for the
     /// assertion to mean anything, and both are in [`held_key_fixture`] and used here:
     ///
-    /// - the coordinator must hold a key **without** having run a DKG on this object, or a
-    ///   second round stalls at `DkgPrivateGather` ([`HeldKey::RestoredWithKey`]);
+    /// - the coordinator must hold a key **without** having run a DKG on this object. Until #267
+    ///   a second round stalled at `DkgPrivateGather` otherwise ([`HeldKey::RestoredWithKey`]);
     /// - the signers must be reloaded after the failed round, or `dkg_completed` keeps them from
     ///   answering the nonce request.
     ///
     /// The mutator also re-proves the kex over the modified commitments. Without that the
     /// signers reject on `kex_verify` and the test exercises packet validation instead of the
     /// path under test.
-    /// Returns whether a signature actually completed. That is `false` on today's `main`:
-    /// the deliverable here is the panic reproduction, and the signing half cannot complete
-    /// until #249/#250 fix the restored coordinator's per-round state. Returned rather than
+    ///
+    /// Returns whether a signature actually completed. That is `false` on today's `main`, and
+    /// signing cannot complete until #249 keeps the held key's polynomials. Returned rather than
     /// asserted so that work has a line to change instead of a comment to find, and not
-    /// asserted as `false` because that would pin behaviour those issues are about to correct.
+    /// asserted as `false` because that would pin behaviour that issue is about to correct.
     #[must_use]
     pub fn held_key_survives_a_malformed_rekey<
         Coordinator: CoordinatorTrait,
@@ -958,18 +1098,21 @@ pub mod test {
         match outcome {
             Err(_) => panic!("signing under the held key panicked after a failed re-keying"),
             Ok(Ok(signed)) => signed,
-            Ok(Err(e)) => panic!("signing failed with {e:?} rather than panicking or signing"),
+            // The re-keying round cleared the held key's polynomials when it started, so signing
+            // is refused until #249 keeps them.
+            Ok(Err(Error::MissingAggregatePublicKey)) => false,
+            Ok(Err(e)) => panic!("signing failed with {e:?}"),
         }
     }
 
     /// How a coordinator came to be holding a group key.
     ///
     /// These are not interchangeable, and the difference is the one that hid
-    /// GHSA-whwx-jj37-4gg5 from three reviewers in a row. A coordinator that ran the round
-    /// still holds that round's `dkg_private_shares`, so a *second* round on the same object
-    /// stalls at `DkgPrivateGather` and never reaches the state where the advisory's panic was
-    /// reachable. A coordinator restored with a key, having run no DKG of its own, does reach
-    /// it. Every per-round-state test is expected to run on both.
+    /// GHSA-whwx-jj37-4gg5 from three reviewers in a row. Until #267 a coordinator that ran the
+    /// round still held that round's `dkg_private_shares`, so a *second* round on the same object
+    /// stalled at `DkgPrivateGather` and never reached the state where the advisory's panic was
+    /// reachable. A coordinator restored with a key, having run no DKG of its own, did reach it.
+    /// Every per-round-state test is expected to run on both.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum HeldKey {
         /// The coordinator ran the DKG round that produced the key.
@@ -1327,6 +1470,48 @@ pub mod test {
             &msg,
             SignatureType::Taproot(Some([128u8; 32])),
         );
+    }
+
+    /// The same coordinators and signers must be able to run DKG again, both after a round that
+    /// completed and after one that was abandoned part way, and sign under each new key.
+    pub fn repeated_dkg<Coordinator: CoordinatorTrait, SignerType: SignerTrait>() {
+        let (mut coordinators, mut signers) = run_dkg::<Coordinator, SignerType>(5, 2);
+        let mut key = coordinators[0].get_aggregate_public_key().unwrap();
+
+        for abandon_first in [false, false, true] {
+            if abandon_first {
+                // Stop once the coordinators hold every private share, then give up on the round
+                let mut pending = vec![coordinators[0].start_dkg_round(None).unwrap()];
+                for _ in 0..3 {
+                    (pending, _) = feedback_messages(&mut coordinators, &mut signers, &pending);
+                }
+                assert!(matches!(pending[0].msg, Message::DkgPrivateSharesDone(_)));
+                for coordinator in coordinators.iter_mut() {
+                    coordinator.reset();
+                }
+            }
+
+            let mut pending = vec![coordinators[0].start_dkg_round(None).unwrap()];
+            let mut results = vec![];
+            while !pending.is_empty() {
+                let (outbound, round_results) =
+                    feedback_messages(&mut coordinators, &mut signers, &pending);
+                results.extend(round_results);
+                pending = outbound;
+            }
+            let [OperationResult::Dkg(new_key)] = results.as_slice() else {
+                panic!(
+                    "DKG must complete again, got {results:?} in state {:?}",
+                    coordinators[0].get_state()
+                );
+            };
+            assert_ne!(*new_key, key);
+            key = *new_key;
+
+            for signature_type in [SignatureType::Frost, SignatureType::Taproot(None)] {
+                run_sign(&mut coordinators, &mut signers, b"new key", signature_type);
+            }
+        }
     }
 
     pub fn verify_packet_sigs<Coordinator: CoordinatorTrait, SignerType: SignerTrait>() {
@@ -2137,6 +2322,58 @@ pub mod test {
                 "Expected signer_ids {expected_signer_ids:?} got {signer_ids:?}"
             );
         }
+    }
+
+    /// Run DKG with signer 1 presenting signer 0's constant terms and proofs of knowledge as its
+    /// own, under higher coefficients of its choice.  Everything else about its message is valid,
+    /// including the key exchange proof, which covers the commitments.
+    pub fn run_dkg_with_copied_proof<Coordinator: CoordinatorTrait, SignerType: SignerTrait>(
+    ) -> (Coordinator, Vec<OperationResult>) {
+        let (mut coordinators, mut signers) = setup::<Coordinator, SignerType>(5, 2);
+        coordinators.truncate(1);
+
+        // Signer 0 goes first, as it would when someone copies from it
+        let copied = std::cell::RefCell::new(vec![]);
+        let mut pending = vec![coordinators[0].start_dkg_round(None).unwrap()];
+        let mut results = vec![];
+        while !pending.is_empty() {
+            let (outbound, round_results) = feedback_mutated_messages(
+                &mut coordinators,
+                &mut signers,
+                &pending,
+                |signer, mut packets| {
+                    for packet in packets.iter_mut() {
+                        let Message::DkgPublicShares(ref mut shares) = packet.msg else {
+                            continue;
+                        };
+                        if signer.signer_id == 0 {
+                            *copied.borrow_mut() = shares.comms.clone();
+                        } else if signer.signer_id == 1 {
+                            for ((_, own), (_, other)) in
+                                shares.comms.iter_mut().zip(copied.borrow().iter())
+                            {
+                                own.id = other.id.clone();
+                                own.poly[0] = other.poly[0];
+                            }
+                            let kex_private_key = Scalar::random(&mut OsRng);
+                            shares.kex_public_key = kex_private_key * G;
+                            shares.kex_proof = crate::net::DkgPublicShares::kex_prove(
+                                shares.dkg_id,
+                                shares.signer_id,
+                                &shares.comms,
+                                &kex_private_key,
+                                &mut OsRng,
+                            );
+                        }
+                    }
+                    packets
+                },
+            );
+            results.extend(round_results);
+            pending = outbound;
+        }
+        assert!(!copied.borrow().is_empty());
+        (coordinators.remove(0), results)
     }
 
     pub fn empty_private_shares<Coordinator: CoordinatorTrait, SignerType: SignerTrait>(
