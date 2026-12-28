@@ -561,6 +561,23 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             };
 
+            // The signers ignore a message with a commitment for a party its sender doesn't own.
+            // Accepting it here would let the sender replace another party's commitment.
+            for (party_id, _) in &dkg_public_shares.comms {
+                if !Aggregator::signer_owns_party(
+                    dkg_public_shares.signer_id,
+                    *party_id,
+                    &self.config.public_keys.signer_key_ids,
+                ) {
+                    warn!(
+                        signer_id = %dkg_public_shares.signer_id,
+                        %party_id,
+                        "DkgPublicShares rejected: signer doesn't own this party"
+                    );
+                    return Ok(());
+                }
+            }
+
             let have_shares = self
                 .dkg_public_shares
                 .contains_key(&dkg_public_shares.signer_id);
@@ -2171,6 +2188,12 @@ pub mod test {
         let mut rng = create_rng();
         let (coordinators, _) = setup::<FireCoordinator<Aggregator>, Signer>(2, 1);
         let mut coordinator: FireCoordinator<Aggregator> = coordinators[0].clone();
+        // The commitments below are for party 0.  In v1 a party is a key, so signer 0 must own it.
+        coordinator
+            .config
+            .public_keys
+            .signer_key_ids
+            .insert(0, HashSet::from([0]));
 
         coordinator.state = State::DkgPublicGather;
         let comms = vec![(
@@ -2229,6 +2252,23 @@ pub mod test {
                 .1
                 .clone()
         );
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn commitment_for_another_signers_party_v1() {
+        crate::state_machine::coordinator::test::commitment_for_another_signers_party::<
+            FireCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn commitment_for_another_signers_party_v2() {
+        crate::state_machine::coordinator::test::commitment_for_another_signers_party::<
+            FireCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
     }
 
     #[test]
