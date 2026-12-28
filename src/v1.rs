@@ -7,7 +7,9 @@ use rand_core::{CryptoRng, RngCore};
 use tracing::warn;
 
 use crate::{
-    common::{check_public_shares, Nonce, PolyCommitment, PublicNonce, Signature, SignatureShare},
+    common::{
+        check_party_public_shares, Nonce, PolyCommitment, PublicNonce, Signature, SignatureShare,
+    },
     compute,
     curve::{
         point::{Point, G},
@@ -163,7 +165,7 @@ impl Party {
         let threshold: usize = self.threshold.try_into()?;
         let mut bad_ids = Vec::new(); //: Vec<u32> = polys
         for (i, comm) in public_shares.iter() {
-            if !check_public_shares(comm, threshold, ctx) {
+            if !check_party_public_shares(*i, comm, threshold, ctx) {
                 bad_ids.push(*i);
             } else {
                 self.group_key += comm.poly[0];
@@ -1031,5 +1033,11 @@ mod tests {
 
         assert!(v1::Signer::validate_party_id(0, 1, &signer_key_ids));
         assert!(!v1::Signer::validate_party_id(0, 0, &signer_key_ids));
+    }
+
+    #[test]
+    /// A commitment whose proof was made by another party must be rejected during DKG
+    fn compute_secrets_copied_commitment() {
+        crate::traits::test_helpers::run_compute_secrets_copied_commitment::<v1::Signer>()
     }
 }

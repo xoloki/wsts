@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use tracing::{debug, info, warn};
 
 use crate::{
-    common::{check_public_shares, PolyCommitment, PublicNonce, Signature, SignatureShare},
+    common::{check_party_public_shares, PolyCommitment, PublicNonce, Signature, SignatureShare},
     compute,
     curve::{ecdsa, point::Point},
     errors::AggregatorError,
@@ -347,7 +347,12 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 .try_into()
                 .map_err(Error::TryFromInt)?;
             for (party_id, comm) in &dkg_public_shares.comms {
-                if !check_public_shares(comm, threshold, &self.current_dkg_id.to_be_bytes()) {
+                if !check_party_public_shares(
+                    *party_id,
+                    comm,
+                    threshold,
+                    &self.current_dkg_id.to_be_bytes(),
+                ) {
                     warn!(
                         signer_id = %dkg_public_shares.signer_id,
                         %party_id,
@@ -570,7 +575,12 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             .map_err(Error::TryFromInt)?;
         let mut bad_ids = Vec::new();
         for (party_id, comm) in &self.party_polynomials {
-            if !check_public_shares(comm, threshold, &self.current_dkg_id.to_be_bytes()) {
+            if !check_party_public_shares(
+                *party_id,
+                comm,
+                threshold,
+                &self.current_dkg_id.to_be_bytes(),
+            ) {
                 bad_ids.push(compute::id(*party_id));
             }
         }
@@ -1319,7 +1329,7 @@ pub mod test {
             other => panic!("{case}: expected BadPolyCommitments, got {other:?}"),
         };
 
-        // Both halves of `check_public_shares` matter on this path, so pin both.
+        // Every part of the check matters on this path, so pin each one.
 
         // The proof of knowledge: a substituted constant term is what a rogue key contribution
         // looks like, and the proof no longer matches poly[0].
@@ -1346,7 +1356,7 @@ pub mod test {
                 .get_mut(&victim_signer_id)
                 .unwrap()
                 .comms;
-            comms[0].1 = honest_comm;
+            comms[0].1 = honest_comm.clone();
             comms[0].1.poly.pop();
         }
         assert_named(
@@ -1354,6 +1364,26 @@ pub mod test {
                 .dkg_end_gathered()
                 .expect_err("a commitment short of threshold coefficients must be rejected"),
             "short commitment",
+        );
+
+        // The party: another party's commitment is valid in itself, but not for this party.
+        let other_comm = coordinator
+            .dkg_public_shares
+            .iter()
+            .find(|(signer_id, _)| **signer_id != victim_signer_id)
+            .map(|(_, shares)| shares.comms[0].1.clone())
+            .unwrap();
+        coordinator
+            .dkg_public_shares
+            .get_mut(&victim_signer_id)
+            .unwrap()
+            .comms[0]
+            .1 = other_comm;
+        assert_named(
+            coordinator
+                .dkg_end_gathered()
+                .expect_err("another party's commitment must be rejected"),
+            "copied commitment",
         );
     }
 
@@ -1366,6 +1396,31 @@ pub mod test {
     #[test]
     fn dkg_end_gathered_rejects_bad_public_shares_v2() {
         dkg_end_gathered_rejects_bad_public_shares::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// A proof of knowledge copied from another party is refused at receipt
+    fn copied_proof_of_knowledge<Aggregator: AggregatorTrait, SignerType: SignerTrait>() {
+        let (coordinator, results) =
+            crate::state_machine::coordinator::test::run_dkg_with_copied_proof::<
+                FrostCoordinator<Aggregator>,
+                SignerType,
+            >();
+        assert!(results.is_empty(), "{results:?}");
+        assert_eq!(coordinator.state, State::DkgPublicGather);
+        assert!(!coordinator.dkg_public_shares.contains_key(&1));
+        assert_eq!(coordinator.dkg_public_shares.len(), 4);
+        assert!(coordinator.aggregate_public_key.is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn copied_proof_of_knowledge_v1() {
+        copied_proof_of_knowledge::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn copied_proof_of_knowledge_v2() {
+        copied_proof_of_knowledge::<v2::Aggregator, v2::Signer>();
     }
 
     #[cfg(feature = "with_v1")]
@@ -1565,7 +1620,7 @@ pub mod test {
                 0,
                 PolyCommitment {
                     id: ID::new(
-                        &Scalar::from(1u32),
+                        &Scalar::from(0u32),
                         &secret,
                         &coordinator.current_dkg_id.to_be_bytes(),
                         &mut rng,

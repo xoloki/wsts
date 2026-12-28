@@ -341,6 +341,43 @@ pub mod test_helpers {
         }
     }
 
+    /// Run compute secrets with one party's commitment, and its proof, filed under another party
+    pub fn run_compute_secrets_copied_commitment<Signer: super::Signer>() {
+        let mut rng = create_rng();
+        let ctx = 0u64.to_be_bytes();
+        let key_ids: [&[u32]; 3] = [&[1, 2], &[3], &[4, 5]];
+        let mut signers: Vec<Signer> = (0u32..)
+            .zip(key_ids)
+            .map(|(id, ids)| Signer::new(id, ids, 3, 5, 3, &mut rng))
+            .collect();
+        let private_shares: HashMap<_, _> = signers.iter().flat_map(|s| s.get_shares()).collect();
+        let mut public_shares: HashMap<u32, PolyCommitment> = signers
+            .iter()
+            .flat_map(|s| s.get_poly_commitments(&ctx, &mut rng))
+            .map(|comm| (comm.id.id.get_u32(), comm))
+            .collect();
+        for signer in signers.iter_mut() {
+            signer
+                .compute_secrets(&private_shares, &public_shares, &ctx)
+                .expect("every party's own commitment must be accepted");
+        }
+
+        // Party 1 and party 2 exist in v1 and in v2
+        public_shares.insert(2, public_shares[&1].clone());
+        for signer in signers.iter_mut() {
+            let errors = signer
+                .compute_secrets(&private_shares, &public_shares, &ctx)
+                .expect_err("a copied commitment must be rejected");
+            assert!(!errors.is_empty());
+            for error in errors.values() {
+                assert!(
+                    matches!(error, DkgError::BadPublicShares(ids) if *ids == [2]),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+
     /// Check that bad polynomial commitments are properly caught as errors during DKG
     pub fn bad_polynomial_commitment<Signer: super::Signer>() {
         let num_keys: u32 = 10;

@@ -1920,6 +1920,58 @@ pub mod test {
         }
     }
 
+    /// Run DKG with signer 1 presenting signer 0's constant terms and proofs of knowledge as its
+    /// own, under higher coefficients of its choice.  Everything else about its message is valid,
+    /// including the key exchange proof, which covers the commitments.
+    pub fn run_dkg_with_copied_proof<Coordinator: CoordinatorTrait, SignerType: SignerTrait>(
+    ) -> (Coordinator, Vec<OperationResult>) {
+        let (mut coordinators, mut signers) = setup::<Coordinator, SignerType>(5, 2);
+        coordinators.truncate(1);
+
+        // Signer 0 goes first, as it would when someone copies from it
+        let copied = std::cell::RefCell::new(vec![]);
+        let mut pending = vec![coordinators[0].start_dkg_round(None).unwrap()];
+        let mut results = vec![];
+        while !pending.is_empty() {
+            let (outbound, round_results) = feedback_mutated_messages(
+                &mut coordinators,
+                &mut signers,
+                &pending,
+                |signer, mut packets| {
+                    for packet in packets.iter_mut() {
+                        let Message::DkgPublicShares(ref mut shares) = packet.msg else {
+                            continue;
+                        };
+                        if signer.signer_id == 0 {
+                            *copied.borrow_mut() = shares.comms.clone();
+                        } else if signer.signer_id == 1 {
+                            for ((_, own), (_, other)) in
+                                shares.comms.iter_mut().zip(copied.borrow().iter())
+                            {
+                                own.id = other.id.clone();
+                                own.poly[0] = other.poly[0];
+                            }
+                            let kex_private_key = Scalar::random(&mut OsRng);
+                            shares.kex_public_key = kex_private_key * G;
+                            shares.kex_proof = crate::net::DkgPublicShares::kex_prove(
+                                shares.dkg_id,
+                                shares.signer_id,
+                                &shares.comms,
+                                &kex_private_key,
+                                &mut OsRng,
+                            );
+                        }
+                    }
+                    packets
+                },
+            );
+            results.extend(round_results);
+            pending = outbound;
+        }
+        assert!(!copied.borrow().is_empty());
+        (coordinators.remove(0), results)
+    }
+
     pub fn empty_private_shares<Coordinator: CoordinatorTrait, SignerType: SignerTrait>(
         num_signers: u32,
         keys_per_signer: u32,

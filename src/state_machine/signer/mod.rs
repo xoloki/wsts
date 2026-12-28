@@ -9,8 +9,8 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     common::{
-        check_public_shares, validate_key_id, validate_signer_id, PolyCommitment, PublicNonce,
-        TupleProof,
+        check_party_public_shares, validate_key_id, validate_signer_id, PolyCommitment,
+        PublicNonce, TupleProof,
     },
     curve::{
         ecdsa,
@@ -612,7 +612,12 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
                     missing_public_shares.insert(*signer_id);
                 } else {
                     for (party_id, comm) in shares.comms.iter() {
-                        if !check_public_shares(comm, threshold, &self.dkg_id.to_be_bytes()) {
+                        if !check_party_public_shares(
+                            *party_id,
+                            comm,
+                            threshold,
+                            &self.dkg_id.to_be_bytes(),
+                        ) {
                             bad_public_shares.insert(*signer_id);
                         } else {
                             self.commitments.insert(*party_id, comm.clone());
