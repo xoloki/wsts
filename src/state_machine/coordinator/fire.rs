@@ -455,6 +455,10 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
     /// Ask signers to send DKG public shares
     pub fn start_public_shares(&mut self) -> Result<Packet, Error> {
         self.dkg_public_shares.clear();
+        // Left over from an earlier round these would make every new DkgPrivateShares look like a
+        // duplicate, and count signers from that round among the ones that finished this one.
+        self.dkg_private_shares.clear();
+        self.dkg_end_messages.clear();
         self.party_polynomials.clear();
         self.dkg_wait_signer_ids = (0..self.config.num_signers).collect();
         info!(
@@ -1870,6 +1874,78 @@ pub mod test {
     };
     use hashbrown::HashMap;
     use std::{slice::from_ref, thread, time::Duration};
+
+    /// A second DKG that leaves out a signer who finished the first one: the key must be computed
+    /// without that signer, whose DkgEnd from the first round says nothing about this one.
+    fn repeated_dkg_drops_absent_signer<Aggregator: AggregatorTrait, SignerType: SignerTrait>() {
+        let (mut coordinators, mut signers) =
+            run_dkg::<FireCoordinator<Aggregator>, SignerType>(10, 2);
+        coordinators.truncate(1);
+        let absent: u32 = 9;
+
+        let begin = coordinators[0].start_dkg_round(None).unwrap();
+        let (outbound, _) = feedback_messages(&mut coordinators, &mut signers, &[begin]);
+        let (outbound, _) = feedback_messages(&mut coordinators, &mut signers, &outbound);
+        assert!(matches!(outbound[0].msg, Message::DkgPrivateBegin(_)));
+
+        // The absent signer sends public shares, and then nothing more
+        let mut signers: Vec<_> = signers
+            .into_iter()
+            .filter(|signer| signer.signer_id != absent)
+            .collect();
+        let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &outbound);
+        assert!(outbound.is_empty() && results.is_empty());
+        assert_eq!(coordinators[0].state, State::DkgPrivateGather);
+
+        // The timeout is switched on only for this one call, so nothing depends on signer speed
+        coordinators[0].config.dkg_private_timeout = Some(Duration::ZERO);
+        let (done, result) = coordinators[0].process_timeout().unwrap();
+        coordinators[0].config.dkg_private_timeout = None;
+        assert!(result.is_none(), "{result:?}");
+        let done = done.expect("dkg_threshold is met without the absent signer");
+
+        let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &[done]);
+        assert!(results.is_empty(), "{results:?}");
+        let (_, results) = feedback_messages(&mut coordinators, &mut signers, &outbound);
+        assert!(
+            matches!(results.as_slice(), [OperationResult::Dkg(_)]),
+            "{results:?}"
+        );
+        crate::state_machine::coordinator::test::run_sign(
+            &mut coordinators,
+            &mut signers,
+            b"without the absent signer",
+            SignatureType::Frost,
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn repeated_dkg_drops_absent_signer_v1() {
+        repeated_dkg_drops_absent_signer::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn repeated_dkg_drops_absent_signer_v2() {
+        repeated_dkg_drops_absent_signer::<v2::Aggregator, v2::Signer>();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn repeated_dkg_v1() {
+        crate::state_machine::coordinator::test::repeated_dkg::<
+            FireCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn repeated_dkg_v2() {
+        crate::state_machine::coordinator::test::repeated_dkg::<
+            FireCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
 
     #[test]
     #[cfg(feature = "with_v1")]
