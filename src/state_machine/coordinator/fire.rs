@@ -452,6 +452,13 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         }
     }
 
+    /// Whether a signer may take part in signing: it finished the DKG round that made the key.  A
+    /// key installed with `set_key_and_party_polynomials` comes without a record of that round, so
+    /// there is nothing to refuse a signer by.
+    fn may_hold_key_share(&self, signer_id: u32) -> bool {
+        self.dkg_end_messages.is_empty() || self.dkg_end_messages.contains_key(&signer_id)
+    }
+
     /// Ask signers to send DKG public shares
     pub fn start_public_shares(&mut self) -> Result<Packet, Error> {
         self.dkg_public_shares.clear();
@@ -1091,11 +1098,8 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             };
 
-            // check that the signer participated in the current DKG round
-            if !self
-                .dkg_end_messages
-                .contains_key(&nonce_response.signer_id)
-            {
+            // check that the signer participated in the DKG round that made this key
+            if !self.may_hold_key_share(nonce_response.signer_id) {
                 warn!(signer_id = %nonce_response.signer_id, "NonceResponse rejected: signer not a DKG participant");
                 return Ok(());
             }
@@ -1243,6 +1247,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             return Ok(());
         };
 
+        let may_hold_key_share = self.may_hold_key_share(sig_share_response.signer_id);
         let Some(response_info) = self.message_nonces.get_mut(&self.message) else {
             warn!(
                 "Sign round {} SignatureShareResponse for round {} from signer {} no message nonces entry",
@@ -1291,11 +1296,8 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             ));
         };
 
-        // check that the signer participated in the current DKG round
-        if !self
-            .dkg_end_messages
-            .contains_key(&sig_share_response.signer_id)
-        {
+        // check that the signer participated in the DKG round that made this key
+        if !may_hold_key_share {
             warn!(signer_id = %sig_share_response.signer_id, "SignatureShareResponse rejected: signer not a DKG participant");
             return Ok(());
         }
@@ -1651,13 +1653,14 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
         aggregate_key: Point,
         party_polynomials: Vec<(u32, PolyCommitment)>,
     ) -> Result<(), Error> {
+        // The aggregator indexes every polynomial up to the threshold
+        let threshold: usize = self.config.threshold.try_into()?;
         let mut computed_key = Point::default();
         let mut bad_poly_commitments = vec![];
         for (i, comm) in &party_polynomials {
-            if let Some(p) = comm.poly.first() {
-                computed_key += p;
-            } else {
-                bad_poly_commitments.push(compute::id(*i));
+            match comm.poly.first() {
+                Some(p) if comm.poly.len() == threshold => computed_key += p,
+                _ => bad_poly_commitments.push(compute::id(*i)),
             }
         }
         if !bad_poly_commitments.is_empty() {
@@ -1678,6 +1681,9 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
         }
         self.aggregate_public_key = Some(aggregate_key);
         self.party_polynomials = party_polynomials;
+        // This is not the key of the last DKG round run here, so who finished that round says
+        // nothing about who can sign now
+        self.dkg_end_messages.clear();
         Ok(())
     }
 
@@ -1738,6 +1744,12 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
     ) -> Result<Packet, Error> {
         // We cannot sign if we haven't first set DKG (either manually or via DKG round).
         if self.aggregate_public_key.is_none() {
+            return Err(Error::MissingAggregatePublicKey);
+        }
+        // Nor without that key's polynomials.  A DKG round clears them when it starts and `reset`
+        // clears them too, while the aggregate key stays, so they can be missing.
+        self.can_move_to(&State::NonceRequest(signature_type))?;
+        if self.party_polynomials.is_empty() {
             return Err(Error::MissingAggregatePublicKey);
         }
         self.message = message.to_vec();
@@ -2054,6 +2066,57 @@ pub mod test {
     fn start_dkg_round_v2() {
         start_dkg_round::<FireCoordinator<v2::Aggregator>>(None);
         start_dkg_round::<FireCoordinator<v2::Aggregator>>(Some(12345u64));
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn installed_key_signs_v1() {
+        crate::state_machine::coordinator::test::installed_key_signs::<
+            FireCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn installed_key_signs_v2() {
+        crate::state_machine::coordinator::test::installed_key_signs::<
+            FireCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn no_signing_without_polynomials_v1() {
+        crate::state_machine::coordinator::test::no_signing_without_polynomials::<
+            FireCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn no_signing_without_polynomials_v2() {
+        crate::state_machine::coordinator::test::no_signing_without_polynomials::<
+            FireCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn installed_polynomials_are_checked_v1() {
+        crate::state_machine::coordinator::test::installed_polynomials_are_checked::<
+            FireCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn installed_polynomials_are_checked_v2() {
+        crate::state_machine::coordinator::test::installed_polynomials_are_checked::<
+            FireCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
     }
 
     #[test]
