@@ -91,7 +91,8 @@ pub trait Signer: Clone + Debug + PartialEq {
     /// Get all private shares for this signer
     fn get_shares(&self) -> HashMap<u32, HashMap<u32, Scalar>>;
 
-    /// Compute all secrets for this signer
+    /// Compute all secrets for this signer.  The parties in `polys` are the group: `shares` from
+    /// a party with no commitment in `polys` must be ignored, not summed.
     fn compute_secrets(
         &mut self,
         shares: &HashMap<u32, HashMap<u32, Scalar>>,
@@ -301,6 +302,68 @@ pub mod test_helpers {
                 }
             }
         }
+    }
+
+    /// Run compute secrets with private shares from a signer that has no public shares.  The
+    /// public shares are the group, so such a signer's private shares must not become part of
+    /// anyone's secret: the result has to be the same as if they had never arrived.
+    pub fn run_compute_secrets_extra_private_shares<Signer: super::Signer>() {
+        let num_keys: u32 = 10;
+        let num_signers: u32 = 4;
+        let threshold: u32 = 7;
+        let signer_ids: Vec<Vec<u32>> = vec![vec![1, 2, 3], vec![4, 5], vec![6, 7, 8], vec![9, 10]];
+        let mut rng = create_rng();
+        let ctx = 0u64.to_be_bytes();
+        let mut signers: Vec<Signer> = signer_ids
+            .iter()
+            .enumerate()
+            .map(|(id, ids)| {
+                Signer::new(
+                    id.try_into().unwrap(),
+                    ids,
+                    num_signers,
+                    num_keys,
+                    threshold,
+                    &mut rng,
+                )
+            })
+            .collect();
+
+        // Every signer sent private shares, but the last signer is not part of the group
+        let mut private_shares = HashMap::new();
+        for signer in signers.iter() {
+            for (party_id, party_shares) in signer.get_shares() {
+                private_shares.insert(party_id, party_shares);
+            }
+        }
+        let outsider = signers.pop().unwrap();
+        let public_shares: HashMap<u32, PolyCommitment> = signers
+            .iter()
+            .flat_map(|s| s.get_poly_commitments(&ctx, &mut rng))
+            .map(|comm| (comm.id.id.get_u32(), comm))
+            .collect();
+        let mut group_private_shares = private_shares.clone();
+        for party_id in outsider.get_shares().keys() {
+            assert!(!public_shares.contains_key(party_id));
+            assert!(group_private_shares.remove(party_id).is_some());
+        }
+
+        let mut expected = signers.clone();
+        for signer in expected.iter_mut() {
+            signer
+                .compute_secrets(&group_private_shares, &public_shares, &ctx)
+                .expect("the group's own shares must be accepted");
+        }
+        for signer in signers.iter_mut() {
+            signer
+                .compute_secrets(&private_shares, &public_shares, &ctx)
+                .expect("private shares from outside the group must be ignored, not fail");
+        }
+
+        assert_eq!(
+            signers, expected,
+            "private shares from a signer with no public shares changed the computed secrets"
+        );
     }
 
     /// Check that bad polynomial lengths are properly caught as errors during DKG

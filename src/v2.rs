@@ -123,7 +123,8 @@ impl Party {
     /// and consistent.  This raises an issue though: what if we have private_shares and
     /// public_shares from different parties?
     /// To resolve the ambiguity, assume that the public_shares represent the correct group of
-    /// parties.  
+    /// parties.  Private shares from a party with no public share are not part of the key: they
+    /// are neither checked nor summed.
     pub fn compute_secret(
         &mut self,
         private_shares: &HashMap<u32, HashMap<u32, Scalar>>,
@@ -166,16 +167,20 @@ impl Party {
             return Err(DkgError::MissingPrivateShares(missing_shares));
         }
 
+        // The parties in public_shares are the group: the group key above is the sum of their
+        // commitments, so the private keys below must be the sum of their shares and no others.
+        // private_shares can also hold shares from a party outside the group, e.g. one whose
+        // shares arrived but which was not accepted into the round.
         let mut bad_shares = Vec::new();
         for key_id in &self.key_ids {
             if let Some(shares) = private_shares.get(key_id) {
-                for (sender, s) in shares {
-                    if let Some(comm) = public_shares.get(sender) {
+                for (sender, comm) in public_shares {
+                    if let Some(s) = shares.get(sender) {
                         if s * G != compute::poly(&compute::id(*key_id), &comm.poly)? {
                             bad_shares.push(*sender);
                         }
                     } else {
-                        warn!("unable to check private share from {}: no corresponding public share, even though we checked for it above", sender);
+                        warn!("no private share from {} for key_id {}, even though we checked for it above", sender, key_id);
                     }
                 }
             } else {
@@ -192,7 +197,10 @@ impl Party {
         for key_id in &self.key_ids {
             self.private_keys.insert(*key_id, Scalar::zero());
             if let Some(shares) = private_shares.get(key_id) {
-                let secret = shares.values().sum();
+                let secret = public_shares
+                    .keys()
+                    .filter_map(|sender| shares.get(sender))
+                    .sum();
                 self.private_keys.insert(*key_id, secret);
             } else {
                 warn!(
@@ -784,7 +792,12 @@ mod tests {
     use crate::{
         curve::scalar::Scalar,
         traits::{
-            self, test_helpers::run_compute_secrets_missing_private_shares, Aggregator, Signer,
+            self,
+            test_helpers::{
+                run_compute_secrets_extra_private_shares,
+                run_compute_secrets_missing_private_shares,
+            },
+            Aggregator, Signer,
         },
         v2,
     };
@@ -893,6 +906,12 @@ mod tests {
     /// Run a distributed key generation round with not enough shares
     pub fn run_compute_secrets_missing_shares() {
         run_compute_secrets_missing_private_shares::<v2::Signer>()
+    }
+
+    #[test]
+    /// Private shares from a party outside the group must not be summed into the secrets
+    fn compute_secrets_extra_private_shares() {
+        run_compute_secrets_extra_private_shares::<v2::Signer>()
     }
 
     #[test]
