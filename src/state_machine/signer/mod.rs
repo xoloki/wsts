@@ -666,7 +666,19 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             }));
         }
 
-        let dkg_end = if self.invalid_private_shares.is_empty() {
+        // Only the signers in DkgEndBegin take part in this key.  We can hold private shares from
+        // a signer the coordinator did not accept, if they reached us before the accepted set did.
+        // compute_secrets leaves such shares out of the key because the signer has no commitment
+        // in self.commitments, and an undecryptable share from it is not a reason to fail the
+        // round: reporting it would accuse a signer the coordinator holds no shares from.
+        let invalid_private_shares: HashMap<u32, BadPrivateShare> = self
+            .invalid_private_shares
+            .iter()
+            .filter(|(signer_id, _)| signer_ids_set.contains(*signer_id))
+            .map(|(signer_id, bad_share)| (*signer_id, bad_share.clone()))
+            .collect();
+
+        let dkg_end = if invalid_private_shares.is_empty() {
             match self.signer.compute_secrets(
                 &self.decrypted_shares,
                 &self.commitments,
@@ -711,9 +723,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             DkgEnd {
                 dkg_id: self.dkg_id,
                 signer_id: self.signer_id,
-                status: DkgStatus::Failure(DkgFailure::BadPrivateShares(
-                    self.invalid_private_shares.clone(),
-                )),
+                status: DkgStatus::Failure(DkgFailure::BadPrivateShares(invalid_private_shares)),
             }
         };
 

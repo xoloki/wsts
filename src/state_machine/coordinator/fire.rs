@@ -4375,4 +4375,164 @@ pub mod test {
             },
         );
     }
+
+    /// The key shares must be summed over the accepted set and nothing else.
+    ///
+    /// A signer whose DkgPrivateShares reach the other signers but not the coordinator is left out
+    /// of the accepted set when the coordinator stops waiting for it.  The other signers have
+    /// already decrypted its shares by then.  If they sum them, the round "succeeds" with key
+    /// shares that do not match the group key: nothing can be signed, and the share check blames
+    /// the honest signers.
+    ///
+    /// With `undecryptable` the late shares are also corrupt.  A signer outside the accepted set
+    /// must not be able to fail the round that way either: the coordinator holds no shares from
+    /// it, so it marks whoever reports them as malicious.
+    fn late_private_shares_stay_out_of_the_key<
+        Aggregator: AggregatorTrait,
+        SignerType: SignerTrait,
+    >(
+        undecryptable: bool,
+    ) {
+        // No timeouts are configured.  The one this test needs is forced below, so nothing here
+        // depends on how long the signers take.
+        let (mut coordinators, mut signers) =
+            setup::<FireCoordinator<Aggregator>, SignerType>(10, 2);
+        coordinators.truncate(1);
+        let mut rng = create_rng();
+        let late: u32 = 9;
+
+        let begin = coordinators[0].start_dkg_round(None).unwrap();
+        let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &[begin]);
+        assert!(results.is_empty(), "{results:?}");
+        assert_eq!(outbound.len(), 1);
+        assert!(matches!(outbound[0].msg, Message::DkgPublicSharesDone(_)));
+        let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &outbound);
+        assert!(results.is_empty(), "{results:?}");
+        assert_eq!(outbound.len(), 1);
+        assert!(matches!(outbound[0].msg, Message::DkgPrivateBegin(_)));
+        let private_begin = outbound[0].clone();
+
+        // Every signer answers DkgPrivateBegin with its DkgPrivateShares
+        let mut share_packets = Vec::new();
+        for signer in signers.iter_mut() {
+            share_packets.extend(
+                signer
+                    .process_inbound_messages(from_ref(&private_begin), &mut rng)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(share_packets.len(), signers.len());
+        let is_late = |packet: &Packet| matches!(&packet.msg, Message::DkgPrivateShares(m) if m.signer_id == late);
+
+        // All of them reach every signer, the late signer's included
+        for signer in signers.iter_mut() {
+            for packet in &share_packets {
+                let mut packet = packet.clone();
+                if undecryptable && is_late(&packet) {
+                    if let Message::DkgPrivateShares(ref mut shares) = packet.msg {
+                        for (_party_id, encrypted) in shares.shares.iter_mut() {
+                            for bytes in encrypted.values_mut() {
+                                // flip a bit of the ciphertext so that it no longer authenticates
+                                *bytes.last_mut().unwrap() ^= 1;
+                            }
+                        }
+                    }
+                }
+                let outbound = signer
+                    .process_inbound_messages(from_ref(&packet), &mut rng)
+                    .unwrap();
+                assert!(outbound.is_empty());
+            }
+        }
+        // Without these the test would pass for the wrong reason
+        for signer in signers.iter().filter(|s| s.signer_id != late) {
+            assert!(
+                signer.dkg_private_shares.contains_key(&late),
+                "the late signer's shares must have reached signer {}",
+                signer.signer_id
+            );
+            assert_eq!(
+                signer.invalid_private_shares.contains_key(&late),
+                undecryptable,
+                "signer {} must hold an invalid share from the late signer exactly when its shares were corrupted",
+                signer.signer_id
+            );
+        }
+
+        // But the coordinator never sees the late signer's shares
+        for packet in share_packets.iter().filter(|packet| !is_late(packet)) {
+            let (outbound, result) = coordinators[0].process(packet).unwrap();
+            assert!(outbound.is_none() && result.is_none());
+        }
+        assert_eq!(coordinators[0].state, State::DkgPrivateGather);
+
+        // The coordinator stops waiting.  The timeout is switched on only for this one call.
+        coordinators[0].config.dkg_private_timeout = Some(Duration::ZERO);
+        let (done, result) = coordinators[0].process_timeout().unwrap();
+        coordinators[0].config.dkg_private_timeout = None;
+        assert!(result.is_none(), "{result:?}");
+        let done = done.expect("dkg_threshold is met without the late signer");
+        let Message::DkgPrivateSharesDone(ref done_msg) = done.msg else {
+            panic!("expected DkgPrivateSharesDone, got {:?}", done.msg);
+        };
+        assert_eq!(done_msg.signer_ids.len(), signers.len() - 1);
+        assert!(!done_msg.signer_ids.contains(&late));
+
+        // Acks, then DkgEndBegin, then every accepted signer's DkgEnd
+        let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &[done]);
+        assert!(results.is_empty(), "{results:?}");
+        assert_eq!(outbound.len(), 1);
+        assert!(matches!(outbound[0].msg, Message::DkgEndBegin(_)));
+        let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &outbound);
+        assert!(outbound.is_empty());
+        let key = match results.as_slice() {
+            [OperationResult::Dkg(key)] => *key,
+            other => panic!("DKG over the accepted set must complete, got {other:?}"),
+        };
+
+        // The key shares the accepted signers hold must be shares of that key
+        let msg = b"late private shares";
+        let request = coordinators[0]
+            .start_signing_round(msg, SignatureType::Frost, None)
+            .unwrap();
+        let mut pending = vec![request];
+        let mut signature = None;
+        for _ in 0..4 {
+            if pending.is_empty() {
+                break;
+            }
+            let (outbound, results) = feedback_messages(&mut coordinators, &mut signers, &pending);
+            for result in results {
+                match result {
+                    OperationResult::Sign(sig) => signature = Some(sig),
+                    other => panic!("signing under the new key failed: {other:?}"),
+                }
+            }
+            pending = outbound;
+        }
+        let signature = signature.expect("the signing round must produce a signature");
+        assert!(signature.verify(&key, msg));
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn late_private_shares_stay_out_of_the_key_v1() {
+        late_private_shares_stay_out_of_the_key::<v1::Aggregator, v1::Signer>(false);
+    }
+
+    #[test]
+    fn late_private_shares_stay_out_of_the_key_v2() {
+        late_private_shares_stay_out_of_the_key::<v2::Aggregator, v2::Signer>(false);
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn undecryptable_late_private_shares_do_not_fail_dkg_v1() {
+        late_private_shares_stay_out_of_the_key::<v1::Aggregator, v1::Signer>(true);
+    }
+
+    #[test]
+    fn undecryptable_late_private_shares_do_not_fail_dkg_v2() {
+        late_private_shares_stay_out_of_the_key::<v2::Aggregator, v2::Signer>(true);
+    }
 }
