@@ -25,7 +25,7 @@ use crate::{
         DkgStatus, Message, NonceRequest, NonceResponse, Packet, SignatureShareRequest,
         SignatureShareResponse, SignatureType,
     },
-    state_machine::{PublicKeys, StateMachine},
+    state_machine::{PublicKeys, SignRound, StateMachine},
     traits::{Signer as SignerTrait, SignerState as SignerSavedState},
     util::{decrypt, encrypt, make_shared_secret},
 };
@@ -52,6 +52,13 @@ pub enum State {
     DkgPrivateSharesDoneAck,
     /// The signer has sent a nonce and is waiting for a signature share request
     SignGather,
+}
+
+impl State {
+    /// Whether this is one of the states of a DKG round
+    pub fn is_dkg(&self) -> bool {
+        !matches!(self, State::Idle | State::SignGather)
+    }
 }
 
 #[derive(thiserror::Error, Clone, Debug)]
@@ -113,15 +120,20 @@ pub enum Error {
     #[error("missing kex public key for key_id {0}")]
     /// Missing KEX public key for a key_id
     MissingKexPublicKey(u32),
+    #[error("the signer holds a key but its key_dkg_id is not set")]
+    /// `Signer::signer` holds a key and `Signer::key_dkg_id` is `None`, so a DKG round would
+    /// destroy that key.  Set `key_dkg_id` to the id of the DKG round that made it.
+    MissingKeyDkgId,
 }
 
 /// The saved state required to reconstruct a signer
 ///
 /// # Restoring a saved state can reuse a nonce
 ///
-/// The state includes the signer's current private nonce, inside `signer`.  A nonce must go into
-/// one signature share and no more: shares made with the same nonce for different signing
-/// requests can reveal the signer's key shares.
+/// The state includes the signer's current private nonce, inside `signer`, and another inside the
+/// previous key if the signer holds two.  A nonce must go into one signature share and no more:
+/// shares made with the same nonce for different signing requests can reveal the signer's key
+/// shares.
 ///
 /// A running [`Signer`] makes a nonce for each `NonceRequest`, signs with it once, and replaces it.
 /// A saved state does not change.  If it was saved while the signer was in [`State::SignGather`],
@@ -138,10 +150,6 @@ pub enum Error {
 pub struct SavedState {
     /// current DKG round ID
     pub dkg_id: u64,
-    /// current signing round ID
-    pub sign_id: u64,
-    /// current signing iteration ID
-    pub sign_iter_id: u64,
     /// the threshold of the keys needed for a valid signature
     pub threshold: u32,
     /// the threshold of the keys needed for a valid DKG
@@ -194,16 +202,33 @@ pub struct SavedState {
     kex_private_key: Scalar,
     /// Ephemeral public keys for key exchange indexed by key_id
     kex_public_keys: HashMap<u32, Point>,
-    /// whether this signer successfully completed DKG for the current dkg_id
-    dkg_completed: bool,
+    /// id of the DKG round that produced the key in `signer`, if it holds one
+    key_dkg_id: Option<u64>,
+    /// the last signing round answered under the key in `signer`, if any
+    last_sign_round: Option<SignRound>,
+    /// the key held before the one in `signer`, kept until the coordinator is known to hold the
+    /// newer one
+    previous_key: Option<PreviousKey<SignerSavedState>>,
+    /// the key, by the id of its DKG round, and the signing round that the current nonces were
+    /// sent for, until they are used
+    nonce_round: Option<(u64, SignRound)>,
+}
+
+/// The key a signer held before its newest one
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviousKey<S> {
+    /// id of the DKG round that produced the key
+    pub dkg_id: u64,
+    /// the `Signer` object holding the key
+    pub signer: S,
+    /// The last signing round answered under this key, if any.  See `Signer::last_sign_round`.
+    pub last_sign_round: Option<SignRound>,
 }
 
 impl fmt::Debug for SavedState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SavedState")
             .field("dkg_id", &self.dkg_id)
-            .field("sign_id", &self.sign_id)
-            .field("sign_iter_id", &self.sign_iter_id)
             .field("threshold", &self.threshold)
             .field("dkg_threshold", &self.dkg_threshold)
             .field("total_signers", &self.total_signers)
@@ -218,6 +243,8 @@ impl fmt::Debug for SavedState {
             .field("dkg_public_shares", &self.dkg_public_shares)
             .field("dkg_private_begin_msg", &self.dkg_private_begin_msg)
             .field("dkg_end_begin_msg", &self.dkg_end_begin_msg)
+            .field("key_dkg_id", &self.key_dkg_id)
+            .field("last_sign_round", &self.last_sign_round)
             .finish_non_exhaustive()
     }
 }
@@ -227,10 +254,6 @@ impl fmt::Debug for SavedState {
 pub struct Signer<SignerType: SignerTrait> {
     /// current DKG round ID
     pub dkg_id: u64,
-    /// current signing round ID
-    pub sign_id: u64,
-    /// current signing iteration ID
-    pub sign_iter_id: u64,
     /// the threshold of the keys needed for a valid signature
     pub threshold: u32,
     /// the threshold of the keys needed for a valid DKG
@@ -283,16 +306,43 @@ pub struct Signer<SignerType: SignerTrait> {
     kex_private_key: Scalar,
     /// Ephemeral public keys for key exchange indexed by key_id
     kex_public_keys: HashMap<u32, Point>,
-    /// whether this signer successfully completed DKG for the current dkg_id
-    dkg_completed: bool,
+    /// ID of the DKG round that produced the key in `signer`, if it holds one.
+    ///
+    /// To give a new signer a key it did not make itself, for example one made before 16.0.0, set
+    /// `signer`, this, and `last_sign_round` if it is known.  Without this the signer ignores
+    /// signing requests for the key, and refuses to start a DKG round with `MissingKeyDkgId`.
+    pub key_dkg_id: Option<u64>,
+    /// The last signing round answered under the key in `signer`, or `None` if there was none.  A
+    /// `NonceRequest` for this key that is not above it is ignored, because it could be an old one
+    /// sent again.
+    ///
+    /// This does not cover requests that the signer missed, for example while it was offline: they
+    /// are above it until the signer answers a later one.  If the signer goes straight into a DKG
+    /// round, sending it a missed request drops it from that round, once per missed request.  Its
+    /// keys are not affected.  The same goes for a coordinator that missed another one's request.
+    ///
+    /// A single request with a very high `sign_id` leaves little or nothing above it, and the
+    /// signer then ignores every normal request under this key.  An operator can recover by
+    /// setting this field to a lower value on the signers, and `current_sign_id` and
+    /// `current_sign_iter_id` in the `SavedState` of every coordinator that saw the request.  That
+    /// lets every old request above the new value through again, so set it no lower than the last
+    /// signing round known to be genuine.
+    pub last_sign_round: Option<SignRound>,
+    /// The key held before the one in `signer`.
+    ///
+    /// A signer that completes a DKG round cannot tell whether the coordinator did, so it keeps
+    /// the older key until a message shows that the coordinator holds the newer one.  It never
+    /// holds more than these two.
+    pub previous_key: Option<PreviousKey<SignerType>>,
+    /// The key, by the id of its DKG round, and the signing round that the current nonces were
+    /// sent for.  They sign for nothing else, and only once: signing clears this.
+    nonce_round: Option<(u64, SignRound)>,
 }
 
 impl<SignerType: SignerTrait> fmt::Debug for Signer<SignerType> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Signer")
             .field("dkg_id", &self.dkg_id)
-            .field("sign_id", &self.sign_id)
-            .field("sign_iter_id", &self.sign_iter_id)
             .field("threshold", &self.threshold)
             .field("dkg_threshold", &self.dkg_threshold)
             .field("total_signers", &self.total_signers)
@@ -307,6 +357,8 @@ impl<SignerType: SignerTrait> fmt::Debug for Signer<SignerType> {
             .field("dkg_public_shares", &self.dkg_public_shares)
             .field("dkg_private_begin_msg", &self.dkg_private_begin_msg)
             .field("dkg_end_begin_msg", &self.dkg_end_begin_msg)
+            .field("key_dkg_id", &self.key_dkg_id)
+            .field("last_sign_round", &self.last_sign_round)
             .finish_non_exhaustive()
     }
 }
@@ -364,8 +416,6 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         debug!("new Signer for signer_id {signer_id} with key_ids {key_ids:?}");
         Ok(Self {
             dkg_id: 0,
-            sign_id: 1,
-            sign_iter_id: 1,
             threshold,
             dkg_threshold,
             total_signers,
@@ -390,7 +440,10 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             coordinator_public_key: None,
             kex_private_key: Scalar::random(rng),
             kex_public_keys: Default::default(),
-            dkg_completed: false,
+            key_dkg_id: None,
+            last_sign_round: None,
+            previous_key: None,
+            nonce_round: None,
         })
     }
 
@@ -401,8 +454,6 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
     pub fn load(state: &SavedState) -> Self {
         Self {
             dkg_id: state.dkg_id,
-            sign_id: state.sign_id,
-            sign_iter_id: state.sign_iter_id,
             threshold: state.threshold,
             dkg_threshold: state.dkg_threshold,
             total_signers: state.total_signers,
@@ -427,7 +478,14 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             coordinator_public_key: state.coordinator_public_key,
             kex_private_key: state.kex_private_key,
             kex_public_keys: state.kex_public_keys.clone(),
-            dkg_completed: state.dkg_completed,
+            key_dkg_id: state.key_dkg_id,
+            last_sign_round: state.last_sign_round,
+            previous_key: state.previous_key.as_ref().map(|key| PreviousKey {
+                dkg_id: key.dkg_id,
+                signer: SignerType::load(&key.signer),
+                last_sign_round: key.last_sign_round,
+            }),
+            nonce_round: state.nonce_round,
         }
     }
 
@@ -438,8 +496,6 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
     pub fn save(&self) -> SavedState {
         SavedState {
             dkg_id: self.dkg_id,
-            sign_id: self.sign_id,
-            sign_iter_id: self.sign_iter_id,
             threshold: self.threshold,
             dkg_threshold: self.dkg_threshold,
             total_signers: self.total_signers,
@@ -464,18 +520,34 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             coordinator_public_key: self.coordinator_public_key,
             kex_private_key: self.kex_private_key,
             kex_public_keys: self.kex_public_keys.clone(),
-            dkg_completed: self.dkg_completed,
+            key_dkg_id: self.key_dkg_id,
+            last_sign_round: self.last_sign_round,
+            previous_key: self.previous_key.as_ref().map(|key| PreviousKey {
+                dkg_id: key.dkg_id,
+                signer: key.signer.save(),
+                last_sign_round: key.last_sign_round,
+            }),
+            nonce_round: self.nonce_round,
         }
     }
 
-    /// Reset internal state
+    /// Reset internal state for DKG round `dkg_id`: round and signing state are cleared, and the
+    /// held key, if any, is kept
     pub fn reset<T: RngCore + CryptoRng>(&mut self, dkg_id: u64, rng: &mut T) {
         self.dkg_id = dkg_id;
+        self.clear_dkg_round(rng);
+        self.public_nonces.clear();
+        self.nonce_round = None;
+        self.state = State::Idle;
+    }
+
+    /// Clear everything a DKG round accumulates.  The held key is not round state and is
+    /// untouched.
+    fn clear_dkg_round<T: RngCore + CryptoRng>(&mut self, rng: &mut T) {
         self.commitments.clear();
         self.decrypted_shares.clear();
         self.decryption_keys.clear();
         self.invalid_private_shares.clear();
-        self.public_nonces.clear();
         self.signer.reset_polys(rng);
         self.dkg_public_shares.clear();
         self.dkg_private_shares.clear();
@@ -485,8 +557,85 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         self.pending_private_shares_done = None;
         self.kex_private_key = Scalar::random(rng);
         self.kex_public_keys.clear();
-        self.dkg_completed = false;
-        self.state = State::Idle;
+    }
+
+    /// The ids of the DKG rounds that produced the keys this signer holds, newest first
+    pub fn held_key_dkg_ids(&self) -> Vec<u64> {
+        let previous = self.previous_key.as_ref().map(|key| key.dkg_id);
+        self.key_dkg_id.into_iter().chain(previous).collect()
+    }
+
+    /// Whether no nonce is held with both keys
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn keys_have_distinct_nonces(&self) -> bool {
+        let Some(previous) = &self.previous_key else {
+            return true;
+        };
+        let nonces = |signer: &SignerType| -> Vec<_> {
+            let state = signer.save();
+            state.parties.into_iter().map(|(_, p)| p.nonce).collect()
+        };
+        let previous = nonces(&previous.signer);
+        nonces(&self.signer).iter().all(|n| !previous.contains(n))
+    }
+
+    /// The `Signer` holding the key produced by DKG round `dkg_id`, and the last signing round
+    /// answered under that key, if this signer has it
+    fn held_key(&mut self, dkg_id: u64) -> Option<(&mut SignerType, &mut Option<SignRound>)> {
+        if self.key_dkg_id == Some(dkg_id) {
+            return Some((&mut self.signer, &mut self.last_sign_round));
+        }
+        self.previous_key
+            .as_mut()
+            .filter(|key| key.dkg_id == dkg_id)
+            .map(|key| (&mut key.signer, &mut key.last_sign_round))
+    }
+
+    /// Record that `signer`, which held `self.key_dkg_id` until now, has the key of the DKG round
+    /// that just completed.  `old` is `signer` as it was before.
+    ///
+    /// With two keys already held it is the older that stays: the coordinator had not named the
+    /// other when this round started, so nothing shows it was ever installed.
+    fn install_key<R: RngCore + CryptoRng>(&mut self, mut old: SignerType, rng: &mut R) {
+        let old_dkg_id = self.key_dkg_id.replace(self.dkg_id);
+        // nothing has been signed under the new key
+        let last_sign_round = self.last_sign_round.take();
+        if let (Some(dkg_id), None) = (old_dkg_id, &self.previous_key) {
+            old.clear_polys();
+            // `old` is a copy, and a nonce must never sign under two keys
+            old.gen_nonces(&self.network_private_key, rng);
+            self.previous_key = Some(PreviousKey {
+                dkg_id,
+                signer: old,
+                last_sign_round,
+            });
+        }
+    }
+
+    /// The coordinator started a DKG round holding the key of round `held`: keep that key only.
+    /// If this signer doesn't have it, or the coordinator holds none, nothing is dropped.
+    fn keep_coordinators_key(&mut self, held: Option<u64>) {
+        let Some(held) = held else { return };
+        if self.key_dkg_id == Some(held) {
+            self.previous_key = None;
+        } else if let Some(key) = self.previous_key.take_if(|key| key.dkg_id == held) {
+            info!(
+                signer_id = %self.signer_id,
+                dropped = ?self.key_dkg_id,
+                kept = %key.dkg_id,
+                "Dropping the key of a DKG round the coordinator did not complete"
+            );
+            self.signer = key.signer;
+            self.key_dkg_id = Some(key.dkg_id);
+            self.last_sign_round = key.last_sign_round;
+        } else {
+            warn!(
+                signer_id = %self.signer_id,
+                %held,
+                held_here = ?self.held_key_dkg_ids(),
+                "The coordinator holds a key this signer does not have"
+            );
+        }
     }
 
     /// Process the slice of packets
@@ -513,6 +662,9 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
     }
 
     /// process the passed incoming message, and return any outgoing messages needed in response
+    ///
+    /// The answer to a `NonceRequest` is made only once.  If it is lost, sending the same request
+    /// again gets no other: the coordinator must use a new `sign_iter_id` or `sign_id`.
     pub fn process<R: RngCore + CryptoRng>(
         &mut self,
         packet: &Packet,
@@ -552,10 +704,10 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
                 self.move_to(State::Idle)?;
                 Ok(out)
             }
-            // Signing phase: NonceRequest accepted from Idle or SignGather (coordinator retry)
-            (State::Idle | State::SignGather, Message::NonceRequest(msg)) => {
-                self.nonce_request(msg, rng)
-            }
+            // Signing phase: NonceRequest accepted from any state.  From Idle or SignGather
+            // (coordinator retry) it just signs; from a DKG state it abandons the round, but only
+            // if it is for a key this signer holds.
+            (_, Message::NonceRequest(msg)) => self.nonce_request(msg, rng),
             (State::SignGather, Message::SignatureShareRequest(msg)) => {
                 self.sign_share_request(msg, rng)
             }
@@ -740,6 +892,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             .map(|(signer_id, bad_share)| (*signer_id, bad_share.clone()))
             .collect();
 
+        let old_signer = self.signer.clone();
         let dkg_end = if invalid_private_shares.is_empty() {
             match self.signer.compute_secrets(
                 &self.decrypted_shares,
@@ -790,7 +943,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         };
 
         if matches!(dkg_end.status, DkgStatus::Success) {
-            self.dkg_completed = true;
+            self.install_key(old_signer, rng);
         }
 
         info!(
@@ -859,27 +1012,54 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         nonce_request: &NonceRequest,
         rng: &mut R,
     ) -> Result<Vec<Message>, Error> {
-        if nonce_request.dkg_id != self.dkg_id {
+        let round = SignRound::from(nonce_request);
+        let Some((_, last_sign_round)) = self.held_key(nonce_request.dkg_id) else {
             warn!(
                 signer_id = %self.signer_id,
                 got = %nonce_request.dkg_id,
-                expected = %self.dkg_id,
-                "NonceRequest dkg_id mismatch"
+                held = ?self.held_key_dkg_ids(),
+                "NonceRequest rejected: not for a key this signer holds"
+            );
+            return Ok(vec![]);
+        };
+        // Signing rounds under a key only go up: an old or repeated request must not replace the
+        // nonces of a signing round in progress, end a DKG round or drop a key.
+        if last_sign_round.is_some_and(|last| round <= last) {
+            let last = *last_sign_round;
+            warn!(
+                signer_id = %self.signer_id,
+                dkg_id = %nonce_request.dkg_id,
+                got = ?round,
+                ?last,
+                "NonceRequest ignored: not above the last signing round under this key"
             );
             return Ok(vec![]);
         }
-        if !self.dkg_completed {
+        *last_sign_round = Some(round);
+        if self.state.is_dkg() {
             warn!(
                 signer_id = %self.signer_id,
                 dkg_id = %self.dkg_id,
-                "NonceRequest rejected: DKG not completed"
+                state = ?self.state,
+                "Abandoning the DKG round in progress to sign under the held key"
             );
-            return Ok(vec![]);
+            self.clear_dkg_round(rng);
+            self.state = State::Idle;
+        }
+        // The coordinator holds this key, so an older one is superseded.  A newer one is not
+        // dropped here: this could be an old request that this signer had missed.
+        if self.key_dkg_id == Some(nonce_request.dkg_id) {
+            self.previous_key = None;
         }
         let mut msgs = vec![];
         let signer_id = self.signer_id;
-        let key_ids = self.signer.get_key_ids();
-        let nonces = self.signer.gen_nonces(&self.network_private_key, rng);
+        let network_private_key = self.network_private_key;
+        let Some((signer, _)) = self.held_key(nonce_request.dkg_id) else {
+            return Ok(vec![]);
+        };
+        let key_ids = signer.get_key_ids();
+        let nonces = signer.gen_nonces(&network_private_key, rng);
+        self.nonce_round = Some((nonce_request.dkg_id, round));
 
         let response = NonceResponse {
             dkg_id: nonce_request.dkg_id,
@@ -911,20 +1091,13 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         sign_request: &SignatureShareRequest,
         rng: &mut R,
     ) -> Result<Vec<Message>, Error> {
-        if sign_request.dkg_id != self.dkg_id {
+        let round = (sign_request.dkg_id, SignRound::from(sign_request));
+        if self.nonce_round != Some(round) {
             warn!(
                 signer_id = %self.signer_id,
-                got = %sign_request.dkg_id,
-                expected = %self.dkg_id,
-                "SignatureShareRequest dkg_id mismatch"
-            );
-            return Ok(vec![]);
-        }
-        if !self.dkg_completed {
-            warn!(
-                signer_id = %self.signer_id,
-                dkg_id = %self.dkg_id,
-                "SignatureShareRequest rejected: DKG not completed"
+                got = ?round,
+                expected = ?self.nonce_round,
+                "SignatureShareRequest rejected: the current nonces were not sent for this key and signing round"
             );
             return Ok(vec![]);
         }
@@ -1002,19 +1175,20 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
 
             let signer_ids = signer_id_set.into_iter().collect::<Vec<_>>();
             let msg = &sign_request.message;
+            let network_private_key = self.network_private_key;
+            let Some((signer, _)) = self.held_key(sign_request.dkg_id) else {
+                return Ok(vec![]);
+            };
             let signature_shares = match sign_request.signature_type {
                 SignatureType::Taproot(merkle_root) => {
-                    self.signer
-                        .sign_taproot(msg, &signer_ids, &key_ids, &nonces, merkle_root)
+                    signer.sign_taproot(msg, &signer_ids, &key_ids, &nonces, merkle_root)
                 }
-                SignatureType::Schnorr => {
-                    self.signer
-                        .sign_schnorr(msg, &signer_ids, &key_ids, &nonces)
-                }
-                SignatureType::Frost => self.signer.sign(msg, &signer_ids, &key_ids, &nonces),
+                SignatureType::Schnorr => signer.sign_schnorr(msg, &signer_ids, &key_ids, &nonces),
+                SignatureType::Frost => signer.sign(msg, &signer_ids, &key_ids, &nonces),
             };
 
-            self.signer.gen_nonces(&self.network_private_key, rng);
+            signer.gen_nonces(&network_private_key, rng);
+            self.nonce_round = None;
 
             let response = SignatureShareResponse {
                 dkg_id: sign_request.dkg_id,
@@ -1035,6 +1209,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             Ok(vec![Message::SignatureShareResponse(response)])
         } else {
             debug!(signer_id = %self.signer_id, "signer not included in SignatureShareRequest");
+            self.nonce_round = None;
             self.move_to(State::Idle)?;
             Ok(Vec::new())
         }
@@ -1045,6 +1220,26 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         dkg_begin: &DkgBegin,
         rng: &mut R,
     ) -> Result<Vec<Message>, Error> {
+        // Round ids only go up: an old or repeated DkgBegin, e.g. a replay, must not reset a round
+        // in progress
+        let highest = self
+            .key_dkg_id
+            .map_or(self.dkg_id, |key_dkg_id| self.dkg_id.max(key_dkg_id));
+        if dkg_begin.dkg_id <= highest {
+            warn!(
+                signer_id = %self.signer_id,
+                got = %dkg_begin.dkg_id,
+                %highest,
+                "DkgBegin ignored: dkg_id not above the current round and key"
+            );
+            return Ok(vec![]);
+        }
+        // A key with no round id was put here by hand.  This round would replace it as if there
+        // were none, and it could not be recovered.
+        if self.key_dkg_id.is_none() && self.signer.save().group_key != Point::default() {
+            return Err(Error::MissingKeyDkgId);
+        }
+        self.keep_coordinators_key(dkg_begin.key_dkg_id);
         self.reset(dkg_begin.dkg_id, rng);
         self.move_to(State::DkgPublicDistribute)?;
 
@@ -1682,6 +1877,65 @@ pub mod test {
 
     #[test]
     #[cfg(feature = "with_v1")]
+    fn signing_uses_up_the_nonces_v1() {
+        signing_uses_up_the_nonces::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn signing_uses_up_the_nonces_v2() {
+        signing_uses_up_the_nonces::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// A signature share replaces the nonces it used and forgets the round they were sent for.
+    /// The signer is `Idle` by then as well, but a nonce must never go into two shares, so each of
+    /// the three is checked here.
+    fn signing_uses_up_the_nonces<
+        Aggregator: crate::traits::Aggregator,
+        SignerType: SignerTrait,
+    >() {
+        use crate::net::SignatureType;
+        use crate::state_machine::coordinator::{
+            frost::Coordinator as FrostCoordinator, test::run_dkg, Coordinator as CoordinatorTrait,
+        };
+
+        let mut rng = create_rng();
+        let (mut coordinators, mut signers) =
+            run_dkg::<FrostCoordinator<Aggregator>, SignerType>(5, 2);
+        let request = coordinators[0]
+            .start_signing_round(b"message", SignatureType::Frost, None)
+            .unwrap();
+        let mut share_request = None;
+        for signer in signers.iter_mut() {
+            let replies = signer
+                .process_inbound_messages(std::slice::from_ref(&request), &mut rng)
+                .unwrap();
+            assert!(signer.nonce_round.is_some());
+            let (outbound, _) = coordinators[0].process(&replies[0]).unwrap();
+            share_request = share_request.or(outbound);
+        }
+        let share_request = share_request.expect("the coordinator has enough nonces");
+
+        let nonces = |signer: &Signer<SignerType>| -> Vec<_> {
+            let parties = signer.signer.save().parties;
+            parties.into_iter().map(|(_, party)| party.nonce).collect()
+        };
+        let mut shares = 0;
+        for signer in signers.iter_mut() {
+            let used = nonces(signer);
+            let replies = signer.process(&share_request, &mut rng).unwrap();
+            assert!(signer.nonce_round.is_none());
+            assert_eq!(signer.state, SignerState::Idle);
+            // a signer that was not chosen sends no share
+            if !replies.is_empty() {
+                shares += 1;
+                assert!(nonces(signer).iter().all(|nonce| !used.contains(nonce)));
+            }
+        }
+        assert!(shares > 0);
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
     fn saved_sign_gather_state_set_to_idle_makes_a_new_nonce_v1() {
         saved_sign_gather_state_set_to_idle_makes_a_new_nonce::<v1::Aggregator, v1::Signer>();
     }
@@ -1767,7 +2021,11 @@ pub mod test {
             "a signer loaded in Idle must not sign: {replies:?}"
         );
 
-        // and it makes a new nonce when the coordinator asks again
+        // and it makes a new nonce when the coordinator asks again, in a new signing round
+        coordinators[0].reset();
+        let nonce_request = coordinators[0]
+            .start_signing_round(b"message", SignatureType::Frost, None)
+            .unwrap();
         let replies = set_to_idle
             .process_inbound_messages(std::slice::from_ref(&nonce_request), &mut rng)
             .unwrap();
@@ -2193,7 +2451,10 @@ pub mod test {
         assert!(!signer.can_dkg_end());
 
         // meet the conditions for DKG_END
-        let dkg_begin = Message::DkgBegin(DkgBegin { dkg_id: 1 });
+        let dkg_begin = Message::DkgBegin(DkgBegin {
+            dkg_id: 1,
+            key_dkg_id: None,
+        });
         let dkg_begin_packet = Packet {
             msg: dkg_begin,
             sig: vec![],
@@ -2362,7 +2623,7 @@ pub mod test {
             "a listed signer must complete: {:?}",
             replies[0].msg
         );
-        assert!(signer.dkg_completed);
+        assert_eq!(signer.key_dkg_id, Some(signer.dkg_id));
 
         // The signer that was left out does not
         let signer = &mut signers[left_out as usize];
@@ -2377,7 +2638,7 @@ pub mod test {
             replies[0].msg
         );
         assert!(
-            !signer.dkg_completed,
+            signer.key_dkg_id.is_none(),
             "a signer left out of DkgEndBegin must not complete DKG"
         );
         assert_eq!(signer.state, SignerState::Idle);

@@ -152,12 +152,28 @@ impl Signable for Message {
 pub struct DkgBegin {
     /// DKG round ID
     pub dkg_id: u64,
+    /// ID of the DKG round that produced the group key the coordinator holds as this round
+    /// starts, or `None` if it holds none.  A signer that finished a round the coordinator did not
+    /// learns from it which key to keep.
+    ///
+    /// An application that keeps the key itself must give it to the coordinator, in the `key` of
+    /// the `SavedState` it loads, before it starts a round.  Signers can't tell a coordinator that
+    /// was not given its key from one that has none, and after two such rounds they can be left
+    /// without it.
+    pub key_dkg_id: Option<u64>,
 }
 
 impl Signable for DkgBegin {
     fn hash(&self, hasher: &mut Sha256) {
         hasher.update("DKG_BEGIN".as_bytes());
         hasher.update(self.dkg_id.to_be_bytes());
+        match self.key_dkg_id {
+            Some(key_dkg_id) => {
+                hasher.update([1u8]);
+                hasher.update(key_dkg_id.to_be_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
     }
 }
 
@@ -523,11 +539,13 @@ impl Signable for DkgEnd {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 /// Nonce request message from coordinator to signers
 pub struct NonceRequest {
-    /// DKG round ID
+    /// ID of the DKG round that produced the key being signed under, not of any round in progress
     pub dkg_id: u64,
-    /// Signing round ID
+    /// Signing round ID.  It only goes up for as long as the key is used: signers ignore a request
+    /// whose `(sign_id, sign_iter_id)` is not above that of every request they answered under the
+    /// key, so an old request sent again has no effect.
     pub sign_id: u64,
-    /// Signing round iteration ID
+    /// Signing round iteration ID, which only goes up within one `sign_id`
     pub sign_iter_id: u64,
     /// The message to sign
     pub message: Vec<u8>,
@@ -570,7 +588,7 @@ impl Signable for NonceRequest {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 /// Nonce response message from signers to coordinator
 pub struct NonceResponse {
-    /// DKG round ID
+    /// ID of the DKG round that produced the key being signed under, not of any round in progress
     pub dkg_id: u64,
     /// Signing round ID
     pub sign_id: u64,
@@ -642,7 +660,7 @@ pub enum SignatureType {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 /// Signature share request message from coordinator to signers
 pub struct SignatureShareRequest {
-    /// DKG round ID
+    /// ID of the DKG round that produced the key being signed under, not of any round in progress
     pub dkg_id: u64,
     /// Signing round ID
     pub sign_id: u64,
@@ -696,7 +714,7 @@ impl Signable for SignatureShareRequest {
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 /// Signature share response message from signers to coordinator
 pub struct SignatureShareResponse {
-    /// DKG round ID
+    /// ID of the DKG round that produced the key being signed under, not of any round in progress
     pub dkg_id: u64,
     /// Signing round ID
     pub sign_id: u64,
@@ -963,9 +981,25 @@ mod test {
     }
 
     #[test]
+    fn dkg_begin_signature_covers_every_field() {
+        let mut rng = create_rng();
+        let private_key = Scalar::random(&mut rng);
+        let public_key = ecdsa::PublicKey::new(&private_key).unwrap();
+        let begin = |dkg_id, key_dkg_id| DkgBegin { dkg_id, key_dkg_id };
+        let sig = begin(3, Some(1)).sign(&private_key).unwrap();
+        assert!(begin(3, Some(1)).verify(&sig, &public_key));
+        for changed in [begin(4, Some(1)), begin(3, Some(2)), begin(3, None)] {
+            assert!(!changed.verify(&sig, &public_key), "{changed:?}");
+        }
+    }
+
+    #[test]
     fn dkg_begin_verify_msg() {
         let test_config = TestConfig::default();
-        let dkg_begin = DkgBegin { dkg_id: 0 };
+        let dkg_begin = DkgBegin {
+            dkg_id: 0,
+            key_dkg_id: None,
+        };
         let dkg_private_begin = DkgPrivateBegin {
             dkg_id: 0,
             key_ids: Default::default(),
