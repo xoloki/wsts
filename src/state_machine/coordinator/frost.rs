@@ -3,10 +3,9 @@ use std::collections::BTreeMap;
 use tracing::{debug, info, warn};
 
 use crate::{
-    common::{check_party_public_shares, PolyCommitment, PublicNonce, Signature, SignatureShare},
+    common::{check_party_public_shares, PublicNonce, Signature, SignatureShare},
     compute,
     curve::{ecdsa, point::Point},
-    errors::AggregatorError,
     net::{
         dkg_private_shares_digest, dkg_public_shares_digest, DkgBegin, DkgEnd, DkgEndBegin,
         DkgPrivateBegin, DkgPrivateShares, DkgPrivateSharesDone, DkgPublicShares,
@@ -15,9 +14,10 @@ use crate::{
     },
     state_machine::{
         coordinator::{
-            Config, Coordinator as CoordinatorTrait, Error, SavedState, SignRoundInfo, State,
+            Config, Coordinator as CoordinatorTrait, Error, KeyState, SavedState, SignRoundInfo,
+            State,
         },
-        DkgError, OperationResult, SignError, StateMachine,
+        DkgError, OperationResult, SignError, SignRound, StateMachine,
     },
     taproot::SchnorrProof,
     traits::Aggregator as AggregatorTrait,
@@ -45,11 +45,10 @@ pub struct Coordinator<Aggregator: AggregatorTrait> {
     /// signers whose DkgPrivateSharesDoneAck carried a different private shares digest
     dkg_private_shares_mismatched_signer_ids: HashSet<u32>,
     dkg_end_messages: BTreeMap<u32, DkgEnd>,
-    party_polynomials: HashMap<u32, PolyCommitment>,
+    /// the key this coordinator signs under; only a successful DKG round replaces it
+    key: Option<KeyState>,
     public_nonces: BTreeMap<u32, NonceResponse>,
     signature_shares: BTreeMap<u32, Vec<SignatureShare>>,
-    /// aggregate public key
-    pub aggregate_public_key: Option<Point>,
     signature: Option<Signature>,
     schnorr_proof: Option<SchnorrProof>,
     /// which signers we're currently waiting on
@@ -78,29 +77,53 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Err(Error::InvalidPacketSignature);
             }
         }
+        // A new signing request for the held key, from another coordinator, abandons the DKG round
+        // in progress, as `start_signing_round` does for our own
+        if let Message::NonceRequest(nonce_request) = &packet.msg {
+            if self.state.is_dkg() && self.is_new_signing_round(nonce_request) {
+                warn!(
+                    dkg_id = %self.current_dkg_id,
+                    state = ?self.state,
+                    "Abandoning the DKG round in progress to sign under the held key"
+                );
+                self.clear_dkg_round();
+                self.state = State::Idle;
+            }
+        }
         loop {
             match self.state.clone() {
                 State::Idle => {
                     // Did we receive a coordinator message?
                     if let Message::DkgBegin(dkg_begin) = &packet.msg {
-                        if self.current_dkg_id == dkg_begin.dkg_id {
-                            // We have already processed this DKG round
+                        if dkg_begin.dkg_id <= self.highest_dkg_id() {
+                            // An old or repeated round; round ids only go up
+                            warn!(
+                                dkg_id = %dkg_begin.dkg_id,
+                                highest = %self.highest_dkg_id(),
+                                "DkgBegin ignored: dkg_id not above the current round and key"
+                            );
                             return Ok((None, None));
                         }
                         // use dkg_id from DkgBegin
                         let packet = self.start_dkg_round(Some(dkg_begin.dkg_id))?;
                         return Ok((Some(packet), None));
                     } else if let Message::NonceRequest(nonce_request) = &packet.msg {
-                        if self.current_sign_id == nonce_request.sign_id {
-                            // We have already processed this sign round
+                        self.signing_key()?;
+                        if !self.is_new_signing_round(nonce_request) {
+                            // An old or repeated request, or one for another key
+                            warn!(
+                                dkg_id = %nonce_request.dkg_id,
+                                sign_id = %nonce_request.sign_id,
+                                sign_iter_id = %nonce_request.sign_iter_id,
+                                "NonceRequest ignored: not a new signing round under the held key"
+                            );
                             return Ok((None, None));
                         }
-                        self.current_sign_iter_id = nonce_request.sign_iter_id;
-                        // use sign_id from NonceRequest
-                        let packet = self.start_signing_round(
+                        // use the ids from NonceRequest
+                        let packet = self.begin_signing_round(
                             nonce_request.message.as_slice(),
                             nonce_request.signature_type,
-                            Some(nonce_request.sign_id),
+                            SignRound::from(nonce_request),
                         )?;
                         return Ok((Some(packet), None));
                     }
@@ -210,7 +233,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                         return Ok((
                             None,
                             Some(OperationResult::Dkg(
-                                self.aggregate_public_key
+                                self.get_aggregate_public_key()
                                     .ok_or(Error::MissingAggregatePublicKey)?,
                             )),
                         ));
@@ -284,25 +307,77 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         }
     }
 
-    /// Whether a signer may take part in signing: it finished the DKG round that made the key.  A
-    /// key installed with `set_key_and_party_polynomials` comes without a record of that round, so
-    /// there is nothing to refuse a signer by.
-    fn may_hold_key_share(&self, signer_id: u32) -> bool {
-        self.dkg_end_messages.is_empty() || self.dkg_end_messages.contains_key(&signer_id)
+    /// Clear everything a DKG round accumulates.  The key is not round state and is untouched.
+    fn clear_dkg_round(&mut self) {
+        self.dkg_public_shares.clear();
+        self.dkg_public_shares_mismatched_signer_ids.clear();
+        self.dkg_public_shares_digest = Default::default();
+        self.dkg_private_shares.clear();
+        self.dkg_private_shares_digest = Default::default();
+        self.dkg_private_shares_mismatched_signer_ids.clear();
+        self.dkg_end_messages.clear();
+    }
+
+    /// The highest DKG round id this coordinator has seen: the round in progress or last run, or
+    /// the round that produced the key, whichever is greater.  A new round must be above it.
+    fn highest_dkg_id(&self) -> u64 {
+        self.key.as_ref().map_or(self.current_dkg_id, |key| {
+            self.current_dkg_id.max(key.dkg_id)
+        })
+    }
+
+    /// The signers a DKG round builds the key over, as sent in `DkgEndBegin`
+    fn dkg_end_signer_ids(&self) -> Vec<u32> {
+        (0..self.config.num_signers).collect()
+    }
+
+    /// Whether another coordinator's signing request is for the key this one holds, and above the
+    /// last signing round under it.  Anything else could be an old request sent again.
+    fn is_new_signing_round(&self, nonce_request: &NonceRequest) -> bool {
+        let last = SignRound {
+            sign_id: self.current_sign_id,
+            sign_iter_id: self.current_sign_iter_id,
+        };
+        self.key
+            .as_ref()
+            .is_some_and(|key| key.dkg_id == nonce_request.dkg_id)
+            && SignRound::from(nonce_request) > last
+    }
+
+    /// Start signing round `round` under the held key, abandoning any DKG round in progress.  The
+    /// caller has checked that it is above the last one.
+    fn begin_signing_round(
+        &mut self,
+        message: &[u8],
+        signature_type: SignatureType,
+        round: SignRound,
+    ) -> Result<Packet, Error> {
+        if self.state.is_dkg() {
+            warn!(
+                dkg_id = %self.current_dkg_id,
+                state = ?self.state,
+                "Abandoning the DKG round in progress to sign under the held key"
+            );
+            self.clear_dkg_round();
+            self.state = State::Idle;
+        }
+        self.can_move_to(&State::NonceRequest(signature_type))?;
+        self.message = message.to_vec();
+        self.current_sign_id = round.sign_id;
+        self.current_sign_iter_id = round.sign_iter_id;
+        info!("Starting signing round {}", self.current_sign_id);
+        self.move_to(State::NonceRequest(signature_type))?;
+        self.request_nonces(signature_type)
+    }
+
+    /// The key to sign under, or `MissingAggregatePublicKey` if there is none
+    fn signing_key(&self) -> Result<&KeyState, Error> {
+        self.key.as_ref().ok_or(Error::MissingAggregatePublicKey)
     }
 
     /// Ask signers to send DKG public shares
     pub fn start_public_shares(&mut self) -> Result<Packet, Error> {
-        self.dkg_public_shares.clear();
-        self.dkg_public_shares_mismatched_signer_ids.clear();
-        self.dkg_public_shares_digest = Default::default();
-        self.dkg_private_shares_digest = Default::default();
-        self.dkg_private_shares_mismatched_signer_ids.clear();
-        // Left over from an earlier round these would make every new DkgPrivateShares look like a
-        // duplicate, and count signers from that round among the ones that finished this one.
-        self.dkg_private_shares.clear();
-        self.dkg_end_messages.clear();
-        self.party_polynomials.clear();
+        self.clear_dkg_round();
         self.ids_to_await = (0..self.config.num_signers).collect();
         info!(
             dkg_id = %self.current_dkg_id,
@@ -310,6 +385,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         );
         let dkg_begin = DkgBegin {
             dkg_id: self.current_dkg_id,
+            key_dkg_id: self.key.as_ref().map(|key| key.dkg_id),
         };
 
         let dkg_begin_packet = Packet {
@@ -355,7 +431,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         let dkg_begin = DkgEndBegin {
             dkg_id: self.current_dkg_id,
             key_ids: (0..self.config.num_keys).collect(),
-            signer_ids: (0..self.config.num_signers).collect(),
+            signer_ids: self.dkg_end_signer_ids(),
             private_shares_digest: self.dkg_private_shares_digest,
         };
         let dkg_end_begin_msg = Packet {
@@ -391,10 +467,9 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             }
 
-            // Validate before caching anything, and refuse the whole message if any commitment
-            // can't be used.  `party_polynomials` is not filled here but in `dkg_end_gathered`, when
-            // the round has succeeded: until then the aggregate key is still the previous round's,
-            // and signing must not pair that key with this round's polynomials.
+            // Validate at receipt, and reject the whole message on any malformed commitment.
+            // Nothing here reaches the key: `dkg_end_gathered` builds the key from the round's
+            // public shares and checks them again, and installs it only if the round succeeds.
             let threshold: usize = self
                 .config
                 .threshold
@@ -670,60 +745,38 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
     }
 
     fn dkg_end_gathered(&mut self) -> Result<(), Error> {
-        // Cache the polynomials used in DKG for the aggregator
-        for signer_id in self.dkg_private_shares.keys() {
+        // Build the key over exactly the DkgEndBegin signers, into locals; the key is installed
+        // in one assignment at the end, so every failure below leaves the previous key untouched.
+        let signer_ids = self.dkg_end_signer_ids();
+        let mut party_polynomials = Vec::new();
+        for signer_id in &signer_ids {
             let Some(dkg_public_shares) = self.dkg_public_shares.get(signer_id) else {
                 warn!(%signer_id, "no DkgPublicShares");
                 return Err(Error::BadStateChange(format!("Should not have transitioned to DkgEndGather since we were missing DkgPublicShares from signer {signer_id}")));
             };
-            for (party_id, comm) in &dkg_public_shares.comms {
-                self.party_polynomials.insert(*party_id, comm.clone());
-            }
+            party_polynomials.extend(dkg_public_shares.comms.iter().cloned());
         }
 
-        // Final sanity check on the polynomial commitments, matching the FIRE coordinator.
-        // The signers check these on receipt, but the aggregate key below is computed from the
-        // coordinator's own view, so a commitment that reached only the coordinator would
-        // otherwise be summed into the group key without its degree or its proof of knowledge
-        // of the constant term ever being verified.
-        let threshold: usize = self
-            .config
-            .threshold
-            .try_into()
-            .map_err(Error::TryFromInt)?;
-        let mut bad_ids = Vec::new();
-        for (party_id, comm) in &self.party_polynomials {
-            if !check_party_public_shares(
-                *party_id,
-                comm,
-                threshold,
-                &self.current_dkg_id.to_be_bytes(),
-            ) {
-                bad_ids.push(compute::id(*party_id));
-            }
-        }
-
-        if !bad_ids.is_empty() {
-            // Don't leave the rejected commitments cached. The state machine stays in
-            // DkgEndGather on this error so nothing reads them today, but a stale map here is a
-            // trap for whoever changes that.
-            self.party_polynomials.clear();
-            return Err(Error::Aggregator(AggregatorError::BadPolyCommitments(
-                bad_ids,
-            )));
-        }
-
-        // Calculate the aggregate public key
-        let key = self
-            .party_polynomials
-            .iter()
-            .fold(Point::default(), |s, (_, comm)| s + comm.poly[0]);
+        // Final check on the polynomial commitments, matching the FIRE coordinator.  The signers
+        // check these on receipt, but the aggregate key is computed from the coordinator's own
+        // view, so a commitment that reached only the coordinator would otherwise be summed into
+        // the group key without its degree or its proof of knowledge of the constant term ever
+        // being verified.
+        let key = KeyState::from_dkg_round(
+            &self.config,
+            self.current_dkg_id,
+            party_polynomials,
+            signer_ids.into_iter().collect(),
+        )?;
 
         info!(
-            %key,
+            key = %key.aggregate_public_key,
             "Aggregate public key"
         );
-        self.aggregate_public_key = Some(key);
+        self.key = Some(key);
+        // signing rounds are counted per key
+        self.current_sign_id = 0;
+        self.current_sign_iter_id = 0;
         self.move_to(State::Idle)
     }
 
@@ -735,7 +788,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             "Requesting Nonces"
         );
         let nonce_request = NonceRequest {
-            dkg_id: self.current_dkg_id,
+            dkg_id: self.signing_key()?.dkg_id,
             sign_id: self.current_sign_id,
             sign_iter_id: self.current_sign_iter_id,
             message: self.message.clone(),
@@ -758,8 +811,9 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         signature_type: SignatureType,
     ) -> Result<(), Error> {
         if let Message::NonceResponse(nonce_response) = &packet.msg {
-            if nonce_response.dkg_id != self.current_dkg_id {
-                return Err(Error::BadDkgId(nonce_response.dkg_id, self.current_dkg_id));
+            let key_dkg_id = self.signing_key()?.dkg_id;
+            if nonce_response.dkg_id != key_dkg_id {
+                return Err(Error::BadDkgId(nonce_response.dkg_id, key_dkg_id));
             }
             if nonce_response.sign_id != self.current_sign_id {
                 return Err(Error::BadSignId(
@@ -781,9 +835,13 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             };
 
-            // check that the signer participated in the DKG round that made this key
-            if !self.may_hold_key_share(nonce_response.signer_id) {
-                warn!(signer_id = %nonce_response.signer_id, "NonceResponse rejected: signer not a DKG participant");
+            // check that the signer is one the key was built over
+            if !self
+                .signing_key()?
+                .signer_ids
+                .contains(&nonce_response.signer_id)
+            {
+                warn!(signer_id = %nonce_response.signer_id, "NonceResponse rejected: signer not a participant in the key");
                 return Ok(());
             }
 
@@ -875,7 +933,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             .cloned()
             .collect::<Vec<NonceResponse>>();
         let sig_share_request = SignatureShareRequest {
-            dkg_id: self.current_dkg_id,
+            dkg_id: self.signing_key()?.dkg_id,
             sign_id: self.current_sign_id,
             sign_iter_id: self.current_sign_iter_id,
             nonce_responses,
@@ -900,17 +958,22 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         signature_type: SignatureType,
     ) -> Result<(), Error> {
         if let Message::SignatureShareResponse(sig_share_response) = &packet.msg {
-            if sig_share_response.dkg_id != self.current_dkg_id {
-                return Err(Error::BadDkgId(
-                    sig_share_response.dkg_id,
-                    self.current_dkg_id,
-                ));
-            }
-            if sig_share_response.sign_id != self.current_sign_id {
-                return Err(Error::BadSignId(
-                    sig_share_response.sign_id,
-                    self.current_sign_id,
-                ));
+            let key_dkg_id = self.signing_key()?.dkg_id;
+            // A late share must not take the place of the signer's real one, nor end the round
+            if (
+                sig_share_response.dkg_id,
+                sig_share_response.sign_id,
+                sig_share_response.sign_iter_id,
+            ) != (key_dkg_id, self.current_sign_id, self.current_sign_iter_id)
+            {
+                warn!(
+                    signer_id = %sig_share_response.signer_id,
+                    dkg_id = %sig_share_response.dkg_id,
+                    sign_id = %sig_share_response.sign_id,
+                    sign_iter_id = %sig_share_response.sign_iter_id,
+                    "SignatureShareResponse ignored: not for the current signing round"
+                );
+                return Ok(());
             }
 
             // check that the signer_id exists in the config
@@ -920,9 +983,13 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             };
 
-            // check that the signer participated in the DKG round that made this key
-            if !self.may_hold_key_share(sig_share_response.signer_id) {
-                warn!(signer_id = %sig_share_response.signer_id, "SignatureShareResponse rejected: signer not a DKG participant");
+            // check that the signer is one the key was built over
+            if !self
+                .signing_key()?
+                .signer_ids
+                .contains(&sig_share_response.signer_id)
+            {
+                warn!(signer_id = %sig_share_response.signer_id, "SignatureShareResponse rejected: signer not a participant in the key");
                 return Ok(());
             }
 
@@ -1000,7 +1067,8 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 "aggregator.sign"
             );
 
-            self.aggregator.init(&self.party_polynomials)?;
+            let party_polynomials = self.signing_key()?.party_polynomials.clone();
+            self.aggregator.init(&party_polynomials)?;
 
             if let SignatureType::Taproot(merkle_root) = signature_type {
                 let schnorr_proof = self.aggregator.sign_taproot(
@@ -1056,9 +1124,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             .values()
             .flat_map(|pn| pn.nonces.clone())
             .collect::<Vec<PublicNonce>>();
-        let Some(group_key) = self.aggregate_public_key else {
-            return Err(Error::MissingAggregatePublicKey);
-        };
+        let group_key = self.signing_key()?.aggregate_public_key;
         let (_, aggregate_nonce) =
             compute::intermediate(&self.message, group_key, &party_ids, &nonces);
 
@@ -1139,10 +1205,9 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
             dkg_private_shares_digest: Default::default(),
             dkg_private_shares_mismatched_signer_ids: Default::default(),
             dkg_end_messages: Default::default(),
-            party_polynomials: Default::default(),
+            key: None,
             public_nonces: Default::default(),
             signature_shares: Default::default(),
-            aggregate_public_key: None,
             signature: None,
             schnorr_proof: None,
             message: Default::default(),
@@ -1170,10 +1235,13 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
                 .dkg_private_shares_mismatched_signer_ids
                 .clone(),
             dkg_end_messages: state.dkg_end_messages.clone(),
-            party_polynomials: state.party_polynomials.clone(),
-            public_nonces: state.message_nonces[&Vec::new()].public_nonces.clone(),
+            key: state.key.clone(),
+            public_nonces: state
+                .message_nonces
+                .get(&Vec::new())
+                .map(|info| info.public_nonces.clone())
+                .unwrap_or_default(),
             signature_shares: state.signature_shares.clone(),
-            aggregate_public_key: state.aggregate_public_key,
             signature: state.signature.clone(),
             schnorr_proof: state.schnorr_proof.clone(),
             message: state.message.clone(),
@@ -1210,10 +1278,9 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
                 .dkg_private_shares_mismatched_signer_ids
                 .clone(),
             dkg_end_messages: self.dkg_end_messages.clone(),
-            party_polynomials: self.party_polynomials.clone(),
+            key: self.key.clone(),
             message_nonces,
             signature_shares: self.signature_shares.clone(),
-            aggregate_public_key: self.aggregate_public_key,
             signature: self.signature.clone(),
             schnorr_proof: self.schnorr_proof.clone(),
             message: self.message.clone(),
@@ -1239,48 +1306,6 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
         self.coordinator_public_key = key;
     }
 
-    /// Set the aggregate key and polynomial commitments used to form that key.
-    ///  Check if the polynomial commitments match the key
-    fn set_key_and_party_polynomials(
-        &mut self,
-        aggregate_key: Point,
-        party_polynomials: Vec<(u32, PolyCommitment)>,
-    ) -> Result<(), Error> {
-        // The aggregator indexes every polynomial up to the threshold
-        let threshold: usize = self.config.threshold.try_into()?;
-        let mut computed_key = Point::default();
-        let mut bad_poly_commitments = vec![];
-        for (i, comm) in &party_polynomials {
-            match comm.poly.first() {
-                Some(p) if comm.poly.len() == threshold => computed_key += p,
-                _ => bad_poly_commitments.push(compute::id(*i)),
-            }
-        }
-        if !bad_poly_commitments.is_empty() {
-            return Err(Error::Aggregator(AggregatorError::BadPolyCommitments(
-                bad_poly_commitments,
-            )));
-        }
-        if computed_key != aggregate_key {
-            return Err(Error::AggregateKeyPolynomialMismatch(
-                computed_key,
-                aggregate_key,
-            ));
-        }
-        let party_polynomials_len = party_polynomials.len();
-        let party_polynomials = HashMap::from_iter(party_polynomials);
-        if party_polynomials.len() != party_polynomials_len {
-            return Err(Error::DuplicatePartyId);
-        }
-        self.aggregate_public_key = Some(aggregate_key);
-        self.party_polynomials = party_polynomials;
-        // This is not the key of the last DKG round run here, so who finished that round says
-        // nothing about who can sign now
-        self.dkg_end_messages.clear();
-        Ok(())
-    }
-
-    /// Process the message inside the passed packet
     fn process(
         &mut self,
         packet: &Packet,
@@ -1290,12 +1315,11 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
 
     /// Retrieve the aggregate public key
     fn get_aggregate_public_key(&self) -> Option<Point> {
-        self.aggregate_public_key
+        self.key.as_ref().map(|key| key.aggregate_public_key)
     }
 
-    /// Set the aggregate public key
-    fn set_aggregate_public_key(&mut self, aggregate_public_key: Option<Point>) {
-        self.aggregate_public_key = aggregate_public_key;
+    fn get_key(&self) -> Option<&KeyState> {
+        self.key.as_ref()
     }
 
     /// Retrieve the current message bytes being signed
@@ -1310,11 +1334,19 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
 
     /// Start a DKG round
     fn start_dkg_round(&mut self, dkg_id: Option<u64>) -> Result<Packet, Error> {
-        if let Some(id) = dkg_id {
-            self.current_dkg_id = id;
-        } else {
-            self.current_dkg_id = self.current_dkg_id.wrapping_add(1);
+        let dkg_id = match dkg_id {
+            Some(id) => id,
+            None => self
+                .highest_dkg_id()
+                .checked_add(1)
+                .ok_or(Error::DkgIdOverflow)?,
+        };
+        // Round ids only go up, past both the last round and the held key's round
+        if dkg_id <= self.highest_dkg_id() {
+            return Err(Error::StaleDkgId(dkg_id, self.highest_dkg_id()));
         }
+        self.can_move_to(&State::DkgPublicDistribute)?;
+        self.current_dkg_id = dkg_id;
         info!("Starting DKG round {}", self.current_dkg_id);
         self.move_to(State::DkgPublicDistribute)?;
         self.start_public_shares()
@@ -1328,35 +1360,29 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
         sign_id: Option<u64>,
     ) -> Result<Packet, Error> {
         // We cannot sign if we haven't first set DKG (either manually or via DKG round).
-        if self.aggregate_public_key.is_none() {
-            return Err(Error::MissingAggregatePublicKey);
+        self.signing_key()?;
+        let sign_id = match sign_id {
+            Some(id) => id,
+            None => self
+                .current_sign_id
+                .checked_add(1)
+                .ok_or(Error::SignIdOverflow)?,
+        };
+        // Signing rounds under a key only go up; signers would ignore any other
+        if sign_id <= self.current_sign_id {
+            return Err(Error::StaleSignId(sign_id, self.current_sign_id));
         }
-        // Nor without that key's polynomials.  A DKG round clears them when it starts and `reset`
-        // clears them too, while the aggregate key stays, so they can be missing.
-        self.can_move_to(&State::NonceRequest(signature_type))?;
-        if self.party_polynomials.is_empty() {
-            return Err(Error::MissingAggregatePublicKey);
-        }
-        self.message = message.to_vec();
-        if let Some(id) = sign_id {
-            self.current_sign_id = id;
-        } else {
-            self.current_sign_id = self.current_sign_id.wrapping_add(1);
-        }
-        info!("Starting signing round {}", self.current_sign_id);
-        self.move_to(State::NonceRequest(signature_type))?;
-        self.request_nonces(signature_type)
+        let round = SignRound {
+            sign_id,
+            sign_iter_id: 0,
+        };
+        self.begin_signing_round(message, signature_type, round)
     }
 
-    // Reset internal state
+    // Reset round state; the key is kept
     fn reset(&mut self) {
         self.state = State::Idle;
-        self.dkg_public_shares.clear();
-        self.dkg_public_shares_mismatched_signer_ids.clear();
-        self.dkg_public_shares_digest = Default::default();
-        self.dkg_private_shares_digest = Default::default();
-        self.dkg_private_shares_mismatched_signer_ids.clear();
-        self.party_polynomials.clear();
+        self.clear_dkg_round();
         self.public_nonces.clear();
         self.signature_shares.clear();
         self.ids_to_await = (0..self.config.num_signers).collect();
@@ -1367,29 +1393,27 @@ impl<Aggregator: AggregatorTrait> CoordinatorTrait for Coordinator<Aggregator> {
 /// Test module for coordinator functionality
 pub mod test {
     use super::*;
+    use crate::{common::PolyCommitment, errors::AggregatorError};
+
     #[test]
     #[cfg(feature = "with_v1")]
     fn held_key_survives_a_malformed_rekey_v1() {
-        // False until #249 lets the coordinator sign under a held key after a failed round; what
-        // matters here is that signing is refused cleanly. Flip this to `assert!(signed)` with
-        // that issue.
-        let _signed_is_false_until_249 =
+        for held in [HeldKey::RanTheRound, HeldKey::RestoredWithKey] {
             crate::state_machine::coordinator::test::held_key_survives_a_malformed_rekey::<
                 FrostCoordinator<v1::Aggregator>,
                 v1::Signer,
-            >();
+            >(held);
+        }
     }
 
     #[test]
     fn held_key_survives_a_malformed_rekey_v2() {
-        // False until #249 lets the coordinator sign under a held key after a failed round; what
-        // matters here is that signing is refused cleanly. Flip this to `assert!(signed)` with
-        // that issue.
-        let _signed_is_false_until_249 =
+        for held in [HeldKey::RanTheRound, HeldKey::RestoredWithKey] {
             crate::state_machine::coordinator::test::held_key_survives_a_malformed_rekey::<
                 FrostCoordinator<v2::Aggregator>,
                 v2::Signer,
-            >();
+            >(held);
+        }
     }
 
     /// A single malicious signer, broadcasting the same malformed commitment to everyone, must
@@ -1464,28 +1488,30 @@ pub mod test {
             pending = next;
         }
 
-        // A malformed commitment must never reach the map that share aggregation indexes, which
-        // is filled only when a round succeeds.
+        // The malformed message is refused at receipt, so nothing it carried is cached, and the
+        // key's commitments are still the previous round's. Before the receipt-time check, the
+        // coordinator held an empty-poly commitment here, and a round that later reached share
+        // aggregation would index it and panic.
         assert!(
             coordinators[0]
+                .get_key()
+                .expect("the previous round's key is kept")
                 .party_polynomials
                 .values()
                 .all(|comm| comm.poly.len() == coordinators[0].config.threshold as usize),
             "a malformed commitment must never be cached"
         );
-        // That map is empty here, so it can't show that the message was refused at receipt.  What
-        // shows it is the error above, and that the message was not stored.
         assert!(
             !coordinators[0].dkg_public_shares.contains_key(&0),
             "a malformed DkgPublicShares message must not be stored"
         );
 
-        // And the application may ask for a signature without the coordinator dying.  The round
-        // cleared the previous key's polynomials when it started, so the answer is an error.
-        let result = coordinators[0].start_signing_round(b"msg", SignatureType::Frost, None);
-        assert!(
-            matches!(result, Err(Error::MissingAggregatePublicKey)),
-            "signing after a failed round must be refused; got {result:?}"
+        // And signing under the previous key goes on
+        run_sign(
+            &mut coordinators,
+            &mut signers,
+            b"msg",
+            SignatureType::Frost,
         );
     }
 
@@ -1656,7 +1682,7 @@ pub mod test {
         );
         assert_eq!(coordinator.state, State::Idle);
         assert!(!coordinator.dkg_public_shares.contains_key(&1));
-        assert!(coordinator.aggregate_public_key.is_none());
+        assert!(coordinator.get_aggregate_public_key().is_none());
     }
 
     #[test]
@@ -1757,8 +1783,8 @@ pub mod test {
                     end_begin_digest_mismatch, equal_after_save_load, equivocating_private_shares,
                     equivocating_public_shares, feedback_messages, feedback_mutated_messages,
                     invalid_nonce, new_coordinator, private_begin_digest_mismatch, run_dkg,
-                    run_dkg_sign, setup, sign_request_with_wrong_key_ids, start_dkg_round,
-                    start_signing_round, verify_packet_sigs,
+                    run_dkg_sign, run_sign, setup, sign_request_with_wrong_key_ids,
+                    start_dkg_round, start_signing_round, verify_packet_sigs, HeldKey,
                 },
                 Config, Coordinator as CoordinatorTrait, State,
             },
@@ -1844,23 +1870,6 @@ pub mod test {
     #[test]
     fn installed_key_signs_v2() {
         crate::state_machine::coordinator::test::installed_key_signs::<
-            FrostCoordinator<v2::Aggregator>,
-            v2::Signer,
-        >();
-    }
-
-    #[test]
-    #[cfg(feature = "with_v1")]
-    fn no_signing_without_polynomials_v1() {
-        crate::state_machine::coordinator::test::no_signing_without_polynomials::<
-            FrostCoordinator<v1::Aggregator>,
-            v1::Signer,
-        >();
-    }
-
-    #[test]
-    fn no_signing_without_polynomials_v2() {
-        crate::state_machine::coordinator::test::no_signing_without_polynomials::<
             FrostCoordinator<v2::Aggregator>,
             v2::Signer,
         >();
@@ -2180,18 +2189,13 @@ pub mod test {
         let signature_type = SignatureType::Frost;
         let message = vec![0u8];
         coordinator.state = State::NonceGather(signature_type);
-        coordinator.aggregate_public_key = Some(Point::from(Scalar::random(&mut rng)));
-        // Populate dkg_end_messages so the DKG participation check passes
-        for signer_id in 0..coordinator.config.num_signers {
-            coordinator.dkg_end_messages.insert(
-                signer_id,
-                DkgEnd {
-                    dkg_id: 0,
-                    signer_id,
-                    status: DkgStatus::Success,
-                },
-            );
-        }
+        // A key from round 0 over every signer, so the participation check passes
+        coordinator.key = Some(KeyState {
+            dkg_id: 0,
+            aggregate_public_key: Point::from(Scalar::random(&mut rng)),
+            party_polynomials: Default::default(),
+            signer_ids: (0..coordinator.config.num_signers).collect(),
+        });
 
         let nonce_response = NonceResponse {
             dkg_id: 0,
@@ -2257,17 +2261,13 @@ pub mod test {
 
         coordinator.ids_to_await = (0..coordinator.config.num_signers).collect();
         coordinator.state = State::SigShareGather(signature_type);
-        // Populate dkg_end_messages so the DKG participation check passes
-        for signer_id in 0..coordinator.config.num_signers {
-            coordinator.dkg_end_messages.insert(
-                signer_id,
-                DkgEnd {
-                    dkg_id: 0,
-                    signer_id,
-                    status: DkgStatus::Success,
-                },
-            );
-        }
+        // A key from round 0 over every signer, so the participation check passes
+        coordinator.key = Some(KeyState {
+            dkg_id: 0,
+            aggregate_public_key: Point::from(Scalar::random(&mut rng)),
+            party_polynomials: Default::default(),
+            signer_ids: (0..coordinator.config.num_signers).collect(),
+        });
 
         let signature_share = SignatureShare {
             id: 1,
@@ -2403,7 +2403,7 @@ pub mod test {
             &coordinators
                 .first()
                 .unwrap()
-                .aggregate_public_key
+                .get_aggregate_public_key()
                 .expect("No aggregate public key set!"),
             &msg
         ));
@@ -2499,28 +2499,31 @@ pub mod test {
     #[test]
     #[cfg(feature = "with_v1")]
     fn old_round_ids_are_ignored_v1() {
-        old_round_ids_are_ignored::<v1::Aggregator>();
+        old_round_ids_are_ignored::<v1::Aggregator, v1::Signer>();
     }
 
     #[test]
     fn old_round_ids_are_ignored_v2() {
-        old_round_ids_are_ignored::<v2::Aggregator>();
+        old_round_ids_are_ignored::<v2::Aggregator, v2::Signer>();
     }
 
-    fn old_round_ids_are_ignored<Aggregator: AggregatorTrait>() {
-        let mut rng = create_rng();
-        let mut config = Config::new(10, 40, 28, Scalar::random(&mut rng));
-        config.verify_packet_sigs = false;
-        let mut coordinator = FrostCoordinator::<Aggregator>::new(config);
+    fn old_round_ids_are_ignored<Aggregator: AggregatorTrait, Signer: SignerTrait>() {
+        let (coordinators, _) = run_dkg::<FrostCoordinator<Aggregator>, Signer>(3, 10);
+        let mut coordinator = coordinators[0].clone();
         let id: u64 = 10;
-        let old_id = id;
+        let old_id = id - 1;
         coordinator.current_dkg_id = id;
         coordinator.current_sign_id = id;
+        coordinator.current_sign_iter_id = id;
+        let key_dkg_id = coordinator.key.as_ref().unwrap().dkg_id;
         // Attempt to start an old DKG round
         let (packet, result) = coordinator
             .process(&Packet {
                 sig: vec![],
-                msg: Message::DkgBegin(DkgBegin { dkg_id: old_id }),
+                msg: Message::DkgBegin(DkgBegin {
+                    dkg_id: old_id,
+                    key_dkg_id: None,
+                }),
             })
             .unwrap();
         assert!(packet.is_none());
@@ -2532,7 +2535,10 @@ pub mod test {
         let (packet, result) = coordinator
             .process(&Packet {
                 sig: vec![],
-                msg: Message::DkgBegin(DkgBegin { dkg_id: id }),
+                msg: Message::DkgBegin(DkgBegin {
+                    dkg_id: id,
+                    key_dkg_id: None,
+                }),
             })
             .unwrap();
         assert!(packet.is_none());
@@ -2545,7 +2551,7 @@ pub mod test {
             .process(&Packet {
                 sig: vec![],
                 msg: Message::NonceRequest(NonceRequest {
-                    dkg_id: id,
+                    dkg_id: key_dkg_id,
                     sign_id: old_id,
                     message: vec![],
                     sign_iter_id: id,
@@ -2563,7 +2569,7 @@ pub mod test {
             .process(&Packet {
                 sig: vec![],
                 msg: Message::NonceRequest(NonceRequest {
-                    dkg_id: id,
+                    dkg_id: key_dkg_id,
                     sign_id: id,
                     message: vec![],
                     sign_iter_id: id,
@@ -2703,5 +2709,362 @@ pub mod test {
                 >(4, 2)
             },
         );
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn failed_rekey_keeps_key_v1() {
+        crate::state_machine::coordinator::test::failed_rekey_keeps_key::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >(4, 2);
+    }
+
+    #[test]
+    fn failed_rekey_keeps_key_v2() {
+        crate::state_machine::coordinator::test::failed_rekey_keeps_key::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >(4, 2);
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn failed_compute_secrets_keeps_key_v1() {
+        crate::state_machine::coordinator::test::failed_compute_secrets_keeps_key::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn failed_compute_secrets_keeps_key_v2() {
+        crate::state_machine::coordinator::test::failed_compute_secrets_keeps_key::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn stuck_rekey_abandoned_by_signing_v1() {
+        crate::state_machine::coordinator::test::stuck_rekey_abandoned_by_signing::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >(4, 2);
+    }
+
+    #[test]
+    fn stuck_rekey_abandoned_by_signing_v2() {
+        crate::state_machine::coordinator::test::stuck_rekey_abandoned_by_signing::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >(4, 2);
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn reset_keeps_key_v1() {
+        crate::state_machine::coordinator::test::reset_keeps_key::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn reset_keeps_key_v2() {
+        crate::state_machine::coordinator::test::reset_keeps_key::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn repeated_rekey_v1() {
+        crate::state_machine::coordinator::test::repeated_rekey::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn repeated_rekey_v2() {
+        crate::state_machine::coordinator::test::repeated_rekey::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn dkg_ids_strictly_increase_v1() {
+        crate::state_machine::coordinator::test::dkg_ids_strictly_increase::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn dkg_ids_strictly_increase_v2() {
+        crate::state_machine::coordinator::test::dkg_ids_strictly_increase::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn restored_key_signs_v1() {
+        crate::state_machine::coordinator::test::restored_key_signs::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn restored_key_signs_v2() {
+        crate::state_machine::coordinator::test::restored_key_signs::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn split_rounds_keep_the_coordinators_key_v1() {
+        crate::state_machine::coordinator::test::split_rounds_keep_the_coordinators_key::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn split_rounds_keep_the_coordinators_key_v2() {
+        crate::state_machine::coordinator::test::split_rounds_keep_the_coordinators_key::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn keyless_coordinator_does_not_drop_keys_v1() {
+        crate::state_machine::coordinator::test::keyless_coordinator_does_not_drop_keys::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn keyless_coordinator_does_not_drop_keys_v2() {
+        crate::state_machine::coordinator::test::keyless_coordinator_does_not_drop_keys::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn replayed_request_keeps_the_newer_key_v1() {
+        crate::state_machine::coordinator::test::replayed_request_keeps_the_newer_key::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn replayed_request_keeps_the_newer_key_v2() {
+        crate::state_machine::coordinator::test::replayed_request_keeps_the_newer_key::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn replayed_request_does_not_end_a_later_round_v1() {
+        crate::state_machine::coordinator::test::replayed_request_does_not_end_a_later_round::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn replayed_request_does_not_end_a_later_round_v2() {
+        crate::state_machine::coordinator::test::replayed_request_does_not_end_a_later_round::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn signing_round_is_bound_to_its_key_v1() {
+        crate::state_machine::coordinator::test::signing_round_is_bound_to_its_key::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn signing_round_is_bound_to_its_key_v2() {
+        crate::state_machine::coordinator::test::signing_round_is_bound_to_its_key::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn duplicate_request_keeps_the_nonces_v1() {
+        crate::state_machine::coordinator::test::duplicate_request_keeps_the_nonces::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn duplicate_request_keeps_the_nonces_v2() {
+        crate::state_machine::coordinator::test::duplicate_request_keeps_the_nonces::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn sign_ids_strictly_increase_v1() {
+        crate::state_machine::coordinator::test::sign_ids_strictly_increase::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn sign_ids_strictly_increase_v2() {
+        crate::state_machine::coordinator::test::sign_ids_strictly_increase::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn stale_sign_id_does_not_end_a_dkg_round_v1() {
+        crate::state_machine::coordinator::test::stale_sign_id_does_not_end_a_dkg_round::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn stale_sign_id_does_not_end_a_dkg_round_v2() {
+        crate::state_machine::coordinator::test::stale_sign_id_does_not_end_a_dkg_round::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn signing_rounds_are_counted_per_key_v1() {
+        crate::state_machine::coordinator::test::signing_rounds_are_counted_per_key::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn signing_rounds_are_counted_per_key_v2() {
+        crate::state_machine::coordinator::test::signing_rounds_are_counted_per_key::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn new_signer_joins_a_dkg_round_v1() {
+        crate::state_machine::coordinator::test::new_signer_joins_a_dkg_round::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn new_signer_joins_a_dkg_round_v2() {
+        crate::state_machine::coordinator::test::new_signer_joins_a_dkg_round::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn shares_for_another_round_are_ignored_v1() {
+        crate::state_machine::coordinator::test::shares_for_another_round_are_ignored::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn shares_for_another_round_are_ignored_v2() {
+        crate::state_machine::coordinator::test::shares_for_another_round_are_ignored::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn missed_request_ends_a_later_round_once_v1() {
+        crate::state_machine::coordinator::test::missed_request_ends_a_later_round_once::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn missed_request_ends_a_later_round_once_v2() {
+        crate::state_machine::coordinator::test::missed_request_ends_a_later_round_once::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn recovery_from_a_very_high_sign_id_v1() {
+        crate::state_machine::coordinator::test::recovery_from_a_very_high_sign_id::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn recovery_from_a_very_high_sign_id_v2() {
+        crate::state_machine::coordinator::test::recovery_from_a_very_high_sign_id::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn signers_given_a_key_v1() {
+        crate::state_machine::coordinator::test::signers_given_a_key::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn signers_given_a_key_v2() {
+        crate::state_machine::coordinator::test::signers_given_a_key::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
     }
 }

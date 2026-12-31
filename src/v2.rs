@@ -133,8 +133,9 @@ impl Party {
         public_shares: &HashMap<u32, PolyCommitment>,
         ctx: &[u8],
     ) -> Result<(), DkgError> {
-        self.private_keys.clear();
-        self.group_key = Point::zero();
+        // Everything is computed into locals and written only once every check has passed, so a
+        // failed round leaves this party's existing key untouched.
+        let mut group_key = Point::zero();
 
         let threshold: usize = self.threshold.try_into()?;
 
@@ -143,7 +144,7 @@ impl Party {
             if !check_party_public_shares(*i, comm, threshold, ctx) {
                 bad_ids.push(*i);
             } else {
-                self.group_key += comm.poly[0];
+                group_key += comm.poly[0];
             }
         }
         if !bad_ids.is_empty() {
@@ -196,14 +197,15 @@ impl Party {
             return Err(DkgError::BadPrivateShares(bad_shares));
         }
 
+        let mut private_keys = HashMap::with_capacity(self.key_ids.len());
         for key_id in &self.key_ids {
-            self.private_keys.insert(*key_id, Scalar::zero());
+            private_keys.insert(*key_id, Scalar::zero());
             if let Some(shares) = private_shares.get(key_id) {
                 let secret = public_shares
                     .keys()
                     .filter_map(|sender| shares.get(sender))
                     .sum();
-                self.private_keys.insert(*key_id, secret);
+                private_keys.insert(*key_id, secret);
             } else {
                 warn!(
                     "no private shares for key_id {}, even though we checked for it above",
@@ -211,6 +213,8 @@ impl Party {
                 );
             }
         }
+        self.private_keys = private_keys;
+        self.group_key = group_key;
 
         Ok(())
     }

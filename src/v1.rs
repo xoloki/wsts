@@ -161,8 +161,9 @@ impl Party {
         public_shares: &HashMap<u32, PolyCommitment>,
         ctx: &[u8],
     ) -> Result<(), DkgError> {
-        self.private_key = Scalar::zero();
-        self.group_key = Point::zero();
+        // Everything is computed into locals and written only once every check has passed, so a
+        // failed round leaves this party's existing key untouched.
+        let mut group_key = Point::zero();
 
         let threshold: usize = self.threshold.try_into()?;
         let mut bad_ids = Vec::new(); //: Vec<u32> = polys
@@ -170,7 +171,7 @@ impl Party {
             if !check_party_public_shares(*i, comm, threshold, ctx) {
                 bad_ids.push(*i);
             } else {
-                self.group_key += comm.poly[0];
+                group_key += comm.poly[0];
             }
         }
         if !bad_ids.is_empty() {
@@ -223,6 +224,7 @@ impl Party {
             .filter_map(|i| private_shares.get(i))
             .sum();
         self.public_key = self.private_key * G;
+        self.group_key = group_key;
 
         Ok(())
     }
@@ -690,8 +692,12 @@ impl traits::Signer for Signer {
         polys: &HashMap<u32, PolyCommitment>,
         ctx: &[u8],
     ) -> Result<(), HashMap<u32, DkgError>> {
+        // Compute on copies of the parties and keep them only if every party succeeds, so a
+        // failed round leaves the signer's existing key, across all its parties, untouched.
+        let mut parties = self.parties.clone();
+        let mut group_key = self.group_key;
         let mut dkg_errors = HashMap::new();
-        for party in &mut self.parties {
+        for party in &mut parties {
             // go through the shares, looking for this party's
             let mut key_shares = HashMap::with_capacity(polys.len());
             for (party_id, signer_shares) in private_shares.iter() {
@@ -702,10 +708,12 @@ impl traits::Signer for Signer {
             if let Err(e) = party.compute_secret(key_shares, polys, ctx) {
                 dkg_errors.insert(party.id, e);
             }
-            self.group_key = party.group_key;
+            group_key = party.group_key;
         }
 
         if dkg_errors.is_empty() {
+            self.parties = parties;
+            self.group_key = group_key;
             Ok(())
         } else {
             Err(dkg_errors)

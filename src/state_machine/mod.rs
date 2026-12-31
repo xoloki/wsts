@@ -7,7 +7,7 @@ use crate::{
     common::{validate_key_id, validate_signer_id, Signature},
     curve::{ecdsa, point::Point},
     errors::AggregatorError,
-    net::DkgFailure,
+    net::{DkgFailure, NonceRequest, SignatureShareRequest},
     state_machine::coordinator::Error as CoordinatorError,
     state_machine::signer::{ConfigError, Error as SignerError},
     taproot::SchnorrProof,
@@ -177,3 +177,32 @@ pub mod coordinator;
 
 /// State machine for signers
 pub mod signer;
+
+/// A signing round under one key: the `sign_id`, then the iteration of that round.  Later rounds
+/// compare greater.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SignRound {
+    // `Ord` is derived, so the order of these fields is the order they are compared in
+    /// Signing round ID
+    pub sign_id: u64,
+    /// Signing round iteration ID
+    pub sign_iter_id: u64,
+}
+
+impl From<&NonceRequest> for SignRound {
+    fn from(request: &NonceRequest) -> Self {
+        Self {
+            sign_id: request.sign_id,
+            sign_iter_id: request.sign_iter_id,
+        }
+    }
+}
+
+impl From<&SignatureShareRequest> for SignRound {
+    fn from(request: &SignatureShareRequest) -> Self {
+        Self {
+            sign_id: request.sign_id,
+            sign_iter_id: request.sign_iter_id,
+        }
+    }
+}
