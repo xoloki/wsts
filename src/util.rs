@@ -3,7 +3,7 @@ use elliptic_curve::{
     hash2curve::{ExpandMsg, ExpandMsgXmd, Expander},
     Error as EllipticCurveError,
 };
-use rand_core::{CryptoRng, OsRng, RngCore};
+use rand_core::{CryptoRng, RngCore};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -114,20 +114,16 @@ pub fn decrypt(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, EncryptionError> 
     Ok(cipher.decrypt(nonce, cipher_data)?)
 }
 
-/// Creates a new random number generator.
-pub fn create_rng() -> impl RngCore + CryptoRng {
-    OsRng
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
     use crate::curve::{point::Point, scalar::Scalar};
+    use rand_core::OsRng;
 
     #[test]
     #[allow(non_snake_case)]
     fn test_shared_secret() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
 
         let x = Scalar::random(&mut rng);
         let y = Scalar::random(&mut rng);
@@ -144,7 +140,7 @@ mod test {
     #[test]
     #[allow(non_snake_case)]
     fn test_encrypt_decrypt() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let msg = "It was many and many a year ago, in a kingdom by the sea...";
 
         let x = Scalar::random(&mut rng);

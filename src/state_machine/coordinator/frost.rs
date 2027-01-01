@@ -1748,7 +1748,7 @@ pub mod test {
         let (mut coordinators, mut signers) =
             setup::<FrostCoordinator<Aggregator>, SignerType>(5, 2);
         let mut coordinator = coordinators.remove(0);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
 
         let begin = coordinator.start_dkg_round(None).unwrap();
         let mut packets = vec![];
@@ -1834,9 +1834,9 @@ pub mod test {
             OperationResult,
         },
         traits::{Aggregator as AggregatorTrait, Signer as SignerTrait},
-        util::create_rng,
         v2,
     };
+    use rand_core::OsRng;
 
     #[test]
     #[cfg(feature = "with_v1")]
@@ -1960,7 +1960,7 @@ pub mod test {
     }
 
     fn start_public_shares<Aggregator: AggregatorTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let config = Config::new(10, 40, 28, Scalar::random(&mut rng));
         let mut coordinator = FrostCoordinator::<Aggregator>::new(config);
 
@@ -1985,7 +1985,7 @@ pub mod test {
     }
 
     fn start_private_shares<Aggregator: AggregatorTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let config = Config::new(10, 40, 28, Scalar::random(&mut rng));
         let mut coordinator = FrostCoordinator::<Aggregator>::new(config);
 
@@ -2011,7 +2011,7 @@ pub mod test {
     /// test basic insertion and detection of duplicates for DkgPublicShares
     fn dkg_public_share<Aggregator: AggregatorTrait, Signer: SignerTrait>() {
         let ctx = 0u64.to_be_bytes();
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let (coordinators, _) = setup::<FrostCoordinator<Aggregator>, Signer>(2, 1);
         let mut coordinator: FrostCoordinator<Aggregator> = coordinators[0].clone();
         // The commitments below are for party 0.  In v1 a party is a key, so signer 0 must own it.
@@ -2231,7 +2231,7 @@ pub mod test {
 
     /// test basic insertion and detection of duplicates for NonceResponse
     fn nonce_response<Aggregator: AggregatorTrait, Signer: SignerTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let (coordinators, _) = setup::<FrostCoordinator<Aggregator>, Signer>(2, 1);
         let mut coordinator: FrostCoordinator<Aggregator> = coordinators[0].clone();
         let signature_type = SignatureType::Frost;
@@ -2302,7 +2302,7 @@ pub mod test {
 
     /// test basic insertion and detection of duplicates for SignatureShareResponse
     fn sig_share<Aggregator: AggregatorTrait, Signer: SignerTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let (coordinators, _) = setup::<FrostCoordinator<Aggregator>, Signer>(2, 1);
         let mut coordinator = coordinators[0].clone();
         let signature_type = SignatureType::Frost;
@@ -3214,7 +3214,7 @@ pub mod test {
             // the same message, sent after a proper one that was accepted
             let coordinator = &mut coordinators[0];
             let start = coordinator.start_dkg_round(None).unwrap();
-            let mut rng = create_rng();
+            let mut rng = OsRng;
             let mut shares = vec![];
             for signer in signers.iter_mut() {
                 shares.extend(

@@ -272,14 +272,15 @@ pub fn point(key: &ecdsa::PublicKey) -> Result<Point, PointError> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::{common::Nonce, util::create_rng};
+    use crate::common::Nonce;
+    use rand_core::OsRng;
 
     /// There must be one nonce for each party: with any other number neither function computes
     /// anything, and with the right one they agree
     #[test]
     #[allow(non_snake_case)]
     fn one_nonce_for_each_party() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let secret = Scalar::random(&mut rng);
         let group_key = Scalar::random(&mut rng) * G;
         let nonces: Vec<PublicNonce> = (0..4)
@@ -306,7 +307,7 @@ mod test {
     /// The tweaked key is the one BIP341 defines by lifting the x coordinate
     #[test]
     fn tweaked_public_key_lifts_x() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let tweak = Scalar::random(&mut rng);
         let point = Point::from(Scalar::random(&mut rng));
         assert_ne!(point.has_even_y(), (-point).has_even_y());

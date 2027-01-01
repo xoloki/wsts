@@ -172,12 +172,13 @@ mod test {
 
     #[cfg(feature = "with_v1")]
     use crate::v1;
-    use crate::{compute, traits::Aggregator, traits::Signer, util::create_rng, v2};
+    use crate::{compute, traits::Aggregator, traits::Signer, v2};
+    use rand_core::OsRng;
 
     #[test]
     #[allow(non_snake_case)]
     fn key_tweaks() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let r = Scalar::random(&mut rng);
         let R = r * G;
         let rp = if R.has_even_y() { r } else { -r };
@@ -310,7 +311,7 @@ mod test {
     #[allow(non_snake_case)]
     #[cfg(feature = "with_v1")]
     fn taproot_sign_verify_v1(merkle_root: Option<[u8; 32]>) {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
 
         // First create and verify a frost signature
         let msg = "It was many and many a year ago".as_bytes();
@@ -382,7 +383,7 @@ mod test {
 
     #[allow(non_snake_case)]
     fn taproot_sign_verify_v2(merkle_root: Option<[u8; 32]>) {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
 
         // First create and verify a frost signature
         let msg = "It was many and many a year ago".as_bytes();

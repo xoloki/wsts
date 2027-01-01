@@ -63,6 +63,7 @@ impl State {
 
 #[derive(thiserror::Error, Clone, Debug)]
 /// Config errors for a signer
+#[non_exhaustive]
 pub enum ConfigError {
     /// Insufficient keys for the number of signers
     #[error("Insufficient keys for the number of signers")]
@@ -80,28 +81,17 @@ pub enum ConfigError {
 
 #[derive(thiserror::Error, Clone, Debug)]
 /// The error type for a signer
+#[non_exhaustive]
 pub enum Error {
     /// Config error
     #[error("Config error {0}")]
     Config(#[from] ConfigError),
-    /// The party ID was invalid
-    #[error("InvalidPartyID")]
-    InvalidPartyID,
-    /// A DKG public share was invalid
-    #[error("InvalidDkgPublicShares")]
-    InvalidDkgPublicShares,
-    /// A DKG private share was invalid
-    #[error("InvalidDkgPrivateShares")]
-    InvalidDkgPrivateShares(Vec<u32>),
     /// A nonce response was invalid
     #[error("InvalidNonceResponse")]
     InvalidNonceResponse,
     /// The signature shares of a signing round could not be made
     #[error("Signing error: {0}")]
     Signing(#[from] SigningError),
-    /// A signature share was invalid
-    #[error("InvalidSignatureShare")]
-    InvalidSignatureShare,
     /// A bad state change was made
     #[error("Bad State Change: {0}")]
     BadStateChange(String),
@@ -1913,9 +1903,9 @@ pub mod test {
             PublicKeys,
         },
         traits::Signer as SignerTrait,
-        util::create_rng,
         v2,
     };
+    use rand_core::OsRng;
 
     use hashbrown::HashSet;
 
@@ -1986,7 +1976,7 @@ pub mod test {
             frost::Coordinator as FrostCoordinator, test::run_dkg, Coordinator as CoordinatorTrait,
         };
 
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let (mut coordinators, mut signers) =
             run_dkg::<FrostCoordinator<Aggregator>, SignerType>(5, 2);
         let request = coordinators[0]
@@ -2045,7 +2035,7 @@ pub mod test {
             frost::Coordinator as FrostCoordinator, test::run_dkg, Coordinator as CoordinatorTrait,
         };
 
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let (mut coordinators, mut signers) =
             run_dkg::<FrostCoordinator<Aggregator>, SignerType>(5, 2);
         coordinators.truncate(1);
@@ -2138,7 +2128,7 @@ pub mod test {
     }
 
     fn bad_config<SignerType: SignerTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
 
         // more signers than keys
         assert!(matches!(
@@ -2284,7 +2274,7 @@ pub mod test {
 
     fn dkg_public_share<SignerType: SignerTrait>() {
         let ctx = 0u64.to_be_bytes();
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let private_key = Scalar::random(&mut rng);
         let public_key = ecdsa::PublicKey::new(&private_key).unwrap();
         let mut public_keys: PublicKeys = Default::default();
@@ -2369,7 +2359,7 @@ pub mod test {
 
     fn public_shares_done<SignerType: SignerTrait>() {
         let ctx = 0u64.to_be_bytes();
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let mut signer = Signer::<SignerType>::new(
             1,
             1,
@@ -2403,7 +2393,7 @@ pub mod test {
     #[cfg(feature = "with_v1")]
     /// test basic insertion and detection of duplicates for DkgPrivateShares for v1
     fn dkg_private_share_v1() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
 
         let private_key = Scalar::random(&mut rng);
         let public_key = ecdsa::PublicKey::new(&private_key).unwrap();
@@ -2468,7 +2458,7 @@ pub mod test {
     #[test]
     /// test basic insertion and detection of duplicates for DkgPrivateShares for v2
     fn dkg_private_share_v2() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
 
         let private_key = Scalar::random(&mut rng);
         let public_key = ecdsa::PublicKey::new(&private_key).unwrap();
@@ -2542,7 +2532,7 @@ pub mod test {
     }
 
     fn can_dkg_end<SignerType: SignerTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let private_key = Scalar::random(&mut rng);
         let public_key = ecdsa::PublicKey::new(&private_key).unwrap();
         let mut public_keys: PublicKeys = Default::default();
@@ -2650,7 +2640,7 @@ pub mod test {
     }
 
     fn dkg_ended<SignerType: SignerTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let mut signer = Signer::<SignerType>::new(
             1,
             1,
@@ -2699,7 +2689,7 @@ pub mod test {
 
         let (mut coordinators, mut signers) =
             setup::<FrostCoordinator<Aggregator>, SignerType>(10, 2);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let left_out: u32 = 0;
         let included: u32 = 1;
 

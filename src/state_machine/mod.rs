@@ -24,6 +24,7 @@ pub trait StateMachine<S, E> {
 /// All possible state machine errors
 #[derive(ThisError, Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 pub enum Error {
     /// signer error
     #[error("signer error {0:?}")]
@@ -35,6 +36,7 @@ pub enum Error {
 
 /// DKG errors
 #[derive(ThisError, Debug, Clone)]
+#[non_exhaustive]
 pub enum DkgError {
     /// DKG public timeout
     #[error("DKG public timeout, waiting for {0:?}")]
@@ -90,6 +92,7 @@ pub enum DkgError {
 /// Sign errors
 #[derive(ThisError, Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 pub enum SignError {
     /// Nonce timeout
     #[error("Nonce timeout, valid responses from {0:?}, signers {1:?} are malicious")]
