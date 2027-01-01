@@ -14,8 +14,8 @@ use crate::{
     },
     state_machine::{
         coordinator::{
-            Config, Coordinator as CoordinatorTrait, Error, KeyState, SavedState, SignRoundInfo,
-            State,
+            private_shares_refusal, Config, Coordinator as CoordinatorTrait, Error, KeyState,
+            SavedState, SignRoundInfo, State,
         },
         DkgError, OperationResult, SignError, SignRound, StateMachine,
     },
@@ -176,7 +176,17 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                     return Ok((Some(packet), None));
                 }
                 State::DkgPrivateGather => {
-                    self.gather_private_shares(packet)?;
+                    if let Err(error) = self.gather_private_shares(packet) {
+                        if let Error::DkgPrivateSharesInvalid(signer_id) = error {
+                            return Ok((
+                                None,
+                                Some(OperationResult::DkgError(
+                                    DkgError::DkgPrivateSharesInvalid(signer_id),
+                                )),
+                            ));
+                        }
+                        return Err(error);
+                    }
                     if self.state == State::DkgPrivateGather {
                         // We need more data
                         return Ok((None, None));
@@ -467,6 +477,17 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             }
 
+            // The signers ignore a message whose key exchange proof is bad, so accepting it would
+            // leave them all waiting for it.  Fail the round, as below.
+            if !dkg_public_shares.kex_verify() {
+                warn!(
+                    signer_id = %dkg_public_shares.signer_id,
+                    "DkgPublicShares rejected: bad kex_proof"
+                );
+                self.move_to(State::Idle)?;
+                return Err(Error::DkgPublicSharesInvalid(dkg_public_shares.signer_id));
+            }
+
             // Validate at receipt, and reject the whole message on any malformed commitment.
             // Nothing here reaches the key: `dkg_end_gathered` builds the key from the round's
             // public shares and checks them again, and installs it only if the round succeeds.
@@ -615,6 +636,19 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             if has_received_shares {
                 info!(signer_id = %dkg_private_shares.signer_id, "received duplicate DkgPrivateShares");
                 return Ok(());
+            }
+
+            // Fail the round, as for public shares: FROST needs every signer and has no timeouts
+            if let Some(refused) = private_shares_refusal::<Aggregator>(
+                dkg_private_shares,
+                &self.config.public_keys.signer_key_ids,
+            ) {
+                warn!(
+                    signer_id = %dkg_private_shares.signer_id,
+                    "DkgPrivateShares rejected: {refused}"
+                );
+                self.move_to(State::Idle)?;
+                return Err(Error::DkgPrivateSharesInvalid(dkg_private_shares.signer_id));
             }
 
             self.ids_to_await.remove(&dkg_private_shares.signer_id);
@@ -2001,26 +2035,26 @@ pub mod test {
         while poly.len() < threshold {
             poly.push(Point::from(Scalar::random(&mut rng)));
         }
+        let comms = vec![(
+            0,
+            PolyCommitment {
+                id: ID::new(
+                    &Scalar::from(0u32),
+                    &secret,
+                    &coordinator.current_dkg_id.to_be_bytes(),
+                    &mut rng,
+                ),
+                poly,
+            },
+        )];
+        let kex_private_key = Scalar::random(&mut rng);
+        let kex_proof = DkgPublicShares::kex_prove(1, 0, &comms, &kex_private_key, &mut rng);
         let public_shares = DkgPublicShares {
             dkg_id: 1,
             signer_id: 0,
-            comms: vec![(
-                0,
-                PolyCommitment {
-                    id: ID::new(
-                        &Scalar::from(0u32),
-                        &secret,
-                        &coordinator.current_dkg_id.to_be_bytes(),
-                        &mut rng,
-                    ),
-                    poly,
-                },
-            )],
-            kex_public_key: Point::from(Scalar::random(&mut rng)),
-            kex_proof: schnorr::Proof {
-                R: Point::new(),
-                s: Scalar::new(),
-            },
+            comms,
+            kex_public_key: Point::from(kex_private_key),
+            kex_proof,
         };
         let packet = Packet {
             msg: Message::DkgPublicShares(public_shares.clone()),
@@ -2146,11 +2180,16 @@ pub mod test {
         let mut coordinator: FrostCoordinator<Aggregator> = coordinators[0].clone();
 
         coordinator.state = State::DkgPrivateGather;
+        // a party of signer 0: its key in v1, itself in v2
+        let signer_key_ids = &coordinator.config.public_keys.signer_key_ids;
+        let party_id = (0..2)
+            .find(|id| Aggregator::signer_owns_party(0, *id, signer_key_ids))
+            .unwrap();
 
         let private_share = DkgPrivateShares {
             dkg_id: 0,
             signer_id: 0,
-            shares: vec![(1, HashMap::new())],
+            shares: vec![(party_id, HashMap::new())],
         };
         let packet = Packet {
             msg: Message::DkgPrivateShares(private_share.clone()),
@@ -2163,7 +2202,7 @@ pub mod test {
         let dup_private_share = DkgPrivateShares {
             dkg_id: 0,
             signer_id: 0,
-            shares: vec![(1, HashMap::new())],
+            shares: vec![(party_id, HashMap::new())],
         };
         let packet = Packet {
             msg: Message::DkgPrivateShares(dup_private_share.clone()),
@@ -3127,5 +3166,98 @@ pub mod test {
             coordinators[0].compute_aggregate_nonce().unwrap(),
             signature.R
         );
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn shares_the_signers_ignore_are_refused_v1() {
+        shares_the_signers_ignore_are_refused::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn shares_the_signers_ignore_are_refused_v2() {
+        shares_the_signers_ignore_are_refused::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// Shares which the other signers ignore end the round and name their sender, and a held key
+    /// still signs.  As a second message from a signer they end nothing.
+    fn shares_the_signers_ignore_are_refused<
+        Aggregator: AggregatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        use crate::state_machine::coordinator::test::{
+            drive_with_tamper, run_sign, REFUSED_SHARES,
+        };
+        for (name, public, tamper) in REFUSED_SHARES {
+            let (mut coordinators, mut signers) =
+                run_dkg::<FrostCoordinator<Aggregator>, SignerType>(5, 2);
+            coordinators.truncate(1);
+            let start = coordinators[0].start_dkg_round(None).unwrap();
+            let results = drive_with_tamper(&mut coordinators, &mut signers, &[start], tamper);
+            let named = match results.as_slice() {
+                [OperationResult::DkgError(DkgError::DkgPublicSharesInvalid(id))] if public => *id,
+                [OperationResult::DkgError(DkgError::DkgPrivateSharesInvalid(id))] if !public => {
+                    *id
+                }
+                other => panic!("{name}: {other:?}"),
+            };
+            assert_eq!(named, 0, "{name}");
+            assert_eq!(coordinators[0].state, State::Idle, "{name}");
+            run_sign(
+                &mut coordinators,
+                &mut signers,
+                b"held key",
+                SignatureType::Frost,
+            );
+
+            // the same message, sent after a proper one that was accepted
+            let coordinator = &mut coordinators[0];
+            let start = coordinator.start_dkg_round(None).unwrap();
+            let mut rng = create_rng();
+            let mut shares = vec![];
+            for signer in signers.iter_mut() {
+                shares.extend(
+                    signer
+                        .process_inbound_messages(std::slice::from_ref(&start), &mut rng)
+                        .unwrap(),
+                );
+            }
+            if !public {
+                let packets = shares.clone();
+                let mut done = None;
+                for packet in &packets {
+                    done = done.or(coordinator.process(packet).unwrap().0);
+                }
+                let done = done.expect("a DkgPublicSharesDone");
+                let mut begin = None;
+                for signer in signers.iter_mut() {
+                    signer.process_inbound_messages(&packets, &mut rng).unwrap();
+                    for ack in signer
+                        .process_inbound_messages(std::slice::from_ref(&done), &mut rng)
+                        .unwrap()
+                    {
+                        begin = begin.or(coordinator.process(&ack).unwrap().0);
+                    }
+                }
+                let begin = begin.expect("a DkgPrivateBegin");
+                shares.clear();
+                for signer in signers.iter_mut() {
+                    shares.extend(
+                        signer
+                            .process_inbound_messages(std::slice::from_ref(&begin), &mut rng)
+                            .unwrap(),
+                    );
+                }
+            }
+            let mut second = shares[0].clone();
+            tamper(&mut second.msg);
+            assert_ne!(second.msg, shares[0].msg, "{name}");
+            let (_, result) = coordinator.process(&shares[0]).unwrap();
+            assert!(result.is_none(), "{name}: {result:?}");
+            let before = coordinator.save();
+            let (_, result) = coordinator.process(&second).unwrap();
+            assert!(result.is_none(), "{name}: {result:?}");
+            assert_eq!(coordinator.save(), before, "{name}");
+        }
     }
 }
