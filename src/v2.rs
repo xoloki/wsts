@@ -15,7 +15,7 @@ use crate::{
         point::{Point, G},
         scalar::Scalar,
     },
-    errors::{AggregatorError, DkgError, NonceError},
+    errors::{AggregatorError, DkgError, LoadError, NonceError, SigningError},
     schnorr::ID,
     taproot::SchnorrProof,
     traits,
@@ -54,6 +54,10 @@ impl fmt::Debug for Party {
 
 impl Party {
     /// Construct a random Party with the passed party ID, key IDs, and parameters
+    ///
+    /// # Panics
+    ///
+    /// Panics if `threshold` is zero.
     pub fn new<RNG: RngCore + CryptoRng>(
         party_id: u32,
         key_ids: &[u32],
@@ -96,11 +100,13 @@ impl Party {
         rng: &mut RNG,
     ) -> Option<PolyCommitment> {
         if let Some(poly) = &self.f {
+            let Some(constant) = poly.data().first() else {
+                warn!("get_poly_commitment called with an empty polynomial");
+                return None;
+            };
             Some(PolyCommitment {
-                id: ID::new(&self.id(), &poly.data()[0], ctx, rng),
-                poly: (0..poly.data().len())
-                    .map(|i| &poly.data()[i] * G)
-                    .collect(),
+                id: ID::new(&self.id(), constant, ctx, rng),
+                poly: poly.data().iter().map(|a| a * G).collect(),
             })
         } else {
             warn!("get_poly_commitment called with no polynomial");
@@ -112,7 +118,7 @@ impl Party {
     pub fn get_shares(&self) -> HashMap<u32, Scalar> {
         let mut shares = HashMap::new();
         if let Some(poly) = &self.f {
-            for i in 1..self.num_keys + 1 {
+            for i in 1..=self.num_keys {
                 shares.insert(i, poly.eval(compute::id(i)));
             }
         } else {
@@ -231,7 +237,7 @@ impl Party {
         party_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> Result<SignatureShare, NonceError> {
+    ) -> Result<SignatureShare, SigningError> {
         self.sign_with_tweak(msg, party_ids, key_ids, nonces, None)
     }
 
@@ -247,7 +253,7 @@ impl Party {
         key_ids: &[u32],
         nonces: &[PublicNonce],
         tweak: Option<Scalar>,
-    ) -> Result<SignatureShare, NonceError> {
+    ) -> Result<SignatureShare, SigningError> {
         // When using BIP-340 32-byte public keys, we have to invert the private key if the
         // public key is odd.  But if we're also using BIP-341 tweaked keys, we have to do
         // the same thing if the tweaked public key is odd.  In that case, only invert the
@@ -280,7 +286,11 @@ impl Party {
         }
         let mut cx = Scalar::zero();
         for key_id in self.key_ids.iter() {
-            cx += c * &self.private_keys[key_id] * compute::lambda(*key_id, key_ids);
+            let private_key = self
+                .private_keys
+                .get(key_id)
+                .ok_or(SigningError::MissingPrivateKey(*key_id))?;
+            cx += c * private_key * compute::lambda(*key_id, key_ids);
         }
 
         cx = cx_sign * cx;
@@ -307,6 +317,14 @@ pub struct Aggregator {
 }
 
 impl Aggregator {
+    /// The group public key, which is there once `init` has succeeded
+    fn group_key(&self) -> Result<Point, AggregatorError> {
+        self.poly
+            .first()
+            .copied()
+            .ok_or(AggregatorError::MissingGroupKey)
+    }
+
     /// Aggregate the party signatures using a tweak.  The posible values for tweak are
     /// None    - standard FROST signature
     /// Some(0) - BIP-340 schnorr signature using 32-byte private key adjustments
@@ -321,10 +339,10 @@ impl Aggregator {
         tweak: Option<Scalar>,
     ) -> Result<(Point, Signature), AggregatorError> {
         let party_ids: Vec<u32> = sig_shares.iter().map(|ss| ss.id).collect();
-        let (_Rs, R) = compute::intermediate(msg, self.poly[0], &party_ids, nonces)?;
+        let aggregate_public_key = self.group_key()?;
+        let (_Rs, R) = compute::intermediate(msg, aggregate_public_key, &party_ids, nonces)?;
         let mut z = Scalar::zero();
         let mut cx_sign = Scalar::one();
-        let aggregate_public_key = self.poly[0];
         let tweaked_public_key = if let Some(t) = tweak {
             if t != Scalar::zero() {
                 let key = compute::tweaked_public_key_from_tweak(&aggregate_public_key, t);
@@ -368,13 +386,16 @@ impl Aggregator {
         tweak: Option<Scalar>,
     ) -> AggregatorError {
         let party_ids: Vec<u32> = sig_shares.iter().map(|ss| ss.id).collect();
-        let (Rs, R) = match compute::intermediate(msg, self.poly[0], &party_ids, nonces) {
+        let aggregate_public_key = match self.group_key() {
+            Ok(key) => key,
+            Err(e) => return e,
+        };
+        let (Rs, R) = match compute::intermediate(msg, aggregate_public_key, &party_ids, nonces) {
             Ok(intermediate) => intermediate,
             Err(e) => return e.into(),
         };
         let mut bad_party_keys = Vec::new();
         let mut bad_party_sigs = Vec::new();
-        let aggregate_public_key = self.poly[0];
         let tweaked_public_key = if let Some(t) = tweak {
             if t != Scalar::zero() {
                 compute::tweaked_public_key_from_tweak(&aggregate_public_key, t)
@@ -456,12 +477,19 @@ impl traits::Aggregator for Aggregator {
     /// Initialize the Aggregator polynomial
     fn init(&mut self, comms: &HashMap<u32, PolyCommitment>) -> Result<(), AggregatorError> {
         let threshold: usize = self.threshold.try_into()?;
-        let mut poly = Vec::with_capacity(threshold);
+        let bad_comms: Vec<Scalar> = comms
+            .values()
+            .filter(|comm| comm.poly.len() != threshold)
+            .map(|comm| comm.id.id)
+            .collect();
+        if !bad_comms.is_empty() {
+            return Err(AggregatorError::BadPolyCommitments(bad_comms));
+        }
 
-        for i in 0..poly.capacity() {
-            poly.push(Point::zero());
-            for (_, comm) in comms {
-                poly[i] += &comm.poly[i];
+        let mut poly = vec![Point::zero(); threshold];
+        for comm in comms.values() {
+            for (sum, a) in poly.iter_mut().zip(&comm.poly) {
+                *sum += a;
             }
         }
 
@@ -515,7 +543,7 @@ impl traits::Aggregator for Aggregator {
         key_ids: &[u32],
         merkle_root: Option<[u8; 32]>,
     ) -> Result<SchnorrProof, AggregatorError> {
-        let tweak = compute::tweak(&self.poly[0], merkle_root);
+        let tweak = compute::tweak(&self.group_key()?, merkle_root);
         let (key, sig) = self.sign_with_tweak(msg, nonces, sig_shares, key_ids, Some(tweak))?;
         let proof = SchnorrProof::new(&sig);
 
@@ -542,27 +570,36 @@ impl traits::Signer for Party {
         Party::new(party_id, key_ids, num_signers, num_keys, threshold, rng)
     }
 
-    fn load(state: &traits::SignerState) -> Self {
+    fn load(state: &traits::SignerState) -> Result<Self, LoadError> {
+        if state.threshold == 0 {
+            return Err(LoadError::ZeroThreshold);
+        }
         // v2 signer contains single party
-        assert_eq!(state.parties.len(), 1);
+        let [(_, party_state)] = state.parties.as_slice() else {
+            return Err(LoadError::PartyCount(state.parties.len()));
+        };
+        let private_keys: HashMap<u32, Scalar> = party_state.private_keys.iter().copied().collect();
+        // There are none before the first DKG round, and after it one for each key ID
+        if !private_keys.is_empty()
+            && !state
+                .key_ids
+                .iter()
+                .all(|key_id| private_keys.contains_key(key_id))
+        {
+            return Err(LoadError::PrivateKeys(state.id));
+        }
 
-        let party_state = &state.parties[0].1;
-
-        Self {
+        Ok(Self {
             party_id: state.id,
             key_ids: state.key_ids.clone(),
             num_keys: state.num_keys,
             num_parties: state.num_parties,
             threshold: state.threshold,
             f: party_state.polynomial.clone(),
-            private_keys: party_state
-                .private_keys
-                .iter()
-                .map(|(k, v)| (*k, *v))
-                .collect(),
+            private_keys,
             group_key: state.group_key,
             nonce: party_state.nonce.clone(),
-        }
+        })
     }
 
     fn save(&self) -> traits::SignerState {
@@ -686,7 +723,7 @@ impl traits::Signer for Party {
         signer_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> Result<Vec<SignatureShare>, NonceError> {
+    ) -> Result<Vec<SignatureShare>, SigningError> {
         Ok(vec![self.sign(msg, signer_ids, key_ids, nonces)?])
     }
 
@@ -696,7 +733,7 @@ impl traits::Signer for Party {
         signer_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> Result<Vec<SignatureShare>, NonceError> {
+    ) -> Result<Vec<SignatureShare>, SigningError> {
         let tweak = Some(Scalar::from(0));
         Ok(vec![self.sign_with_tweak(
             msg, signer_ids, key_ids, nonces, tweak,
@@ -710,7 +747,7 @@ impl traits::Signer for Party {
         key_ids: &[u32],
         nonces: &[PublicNonce],
         merkle_root: Option<[u8; 32]>,
-    ) -> Result<Vec<SignatureShare>, NonceError> {
+    ) -> Result<Vec<SignatureShare>, SigningError> {
         let tweak = compute::tweak(&self.group_key, merkle_root);
         Ok(vec![self.sign_with_tweak(
             msg,
@@ -857,7 +894,7 @@ mod tests {
         let signer = v2::Party::new(0, &key_ids, 1, n, t, &mut rng);
 
         let state = signer.save();
-        let loaded = v2::Party::load(&state);
+        let loaded = v2::Party::load(&state).unwrap();
 
         assert_eq!(signer, loaded);
     }

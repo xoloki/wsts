@@ -399,9 +399,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         };
 
         let dkg_begin_packet = Packet {
-            sig: dkg_begin
-                .sign(&self.config.message_private_key)
-                .expect("Failed to sign DkgBegin"),
+            sig: dkg_begin.sign(&self.config.message_private_key)?,
             msg: Message::DkgBegin(dkg_begin),
         };
         self.move_to(State::DkgPublicGather)?;
@@ -422,9 +420,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             public_shares_digest: self.dkg_public_shares_digest,
         };
         let dkg_private_begin_msg = Packet {
-            sig: dkg_begin
-                .sign(&self.config.message_private_key)
-                .expect("Failed to sign DkgPrivateBegin"),
+            sig: dkg_begin.sign(&self.config.message_private_key)?,
             msg: Message::DkgPrivateBegin(dkg_begin),
         };
         self.move_to(State::DkgPrivateGather)?;
@@ -445,7 +441,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             private_shares_digest: self.dkg_private_shares_digest,
         };
         let dkg_end_begin_msg = Packet {
-            sig: dkg_begin.sign(&self.config.message_private_key).expect(""),
+            sig: dkg_begin.sign(&self.config.message_private_key)?,
             msg: Message::DkgEndBegin(dkg_begin),
         };
         self.move_to(State::DkgEndGather)?;
@@ -562,9 +558,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             signer_ids,
         };
         let packet = Packet {
-            sig: msg
-                .sign(&self.config.message_private_key)
-                .expect("Failed to sign DkgPublicSharesDone"),
+            sig: msg.sign(&self.config.message_private_key)?,
             msg: Message::DkgPublicSharesDone(msg),
         };
         self.move_to(State::DkgPublicSharesDoneGather)?;
@@ -681,9 +675,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             signer_ids,
         };
         let packet = Packet {
-            sig: msg
-                .sign(&self.config.message_private_key)
-                .expect("Failed to sign DkgPrivateSharesDone"),
+            sig: msg.sign(&self.config.message_private_key)?,
             msg: Message::DkgPrivateSharesDone(msg),
         };
         self.move_to(State::DkgPrivateSharesDoneGather)?;
@@ -829,9 +821,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             signature_type,
         };
         let nonce_request_msg = Packet {
-            sig: nonce_request
-                .sign(&self.config.message_private_key)
-                .expect(""),
+            sig: nonce_request.sign(&self.config.message_private_key)?,
             msg: Message::NonceRequest(nonce_request),
         };
         self.ids_to_await = (0..self.config.num_signers).collect();
@@ -989,9 +979,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             signature_type,
         };
         let sig_share_request_msg = Packet {
-            sig: sig_share_request
-                .sign(&self.config.message_private_key)
-                .expect(""),
+            sig: sig_share_request.sign(&self.config.message_private_key)?,
             msg: Message::SignatureShareRequest(sig_share_request),
         };
         self.ids_to_await = self.public_nonces.keys().copied().collect();
@@ -1106,7 +1094,14 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             let shares = &self
                 .public_nonces
                 .keys()
-                .flat_map(|i| self.signature_shares[i].clone())
+                .flat_map(|i| {
+                    if let Some(shares) = self.signature_shares.get(i) {
+                        shares.clone()
+                    } else {
+                        warn!(sign_id = %self.current_sign_id, signer_id = %i, "Have nonces but no signature shares from signer");
+                        vec![]
+                    }
+                })
                 .collect::<Vec<SignatureShare>>();
 
             debug!(
@@ -1825,13 +1820,14 @@ pub mod test {
             coordinator::{
                 frost::Coordinator as FrostCoordinator,
                 test::{
-                    bad_signature_share_request, btc_sign_verify, check_signature_shares,
-                    coordinator_state_machine, empty_private_shares, empty_public_shares,
-                    end_begin_digest_mismatch, equal_after_save_load, equivocating_private_shares,
-                    equivocating_public_shares, feedback_messages, feedback_mutated_messages,
-                    invalid_nonce, new_coordinator, private_begin_digest_mismatch, run_dkg,
-                    run_dkg_sign, run_sign, setup, sign_request_with_wrong_key_ids,
-                    start_dkg_round, start_signing_round, verify_packet_sigs, HeldKey,
+                    bad_message_private_key, bad_signature_share_request, btc_sign_verify,
+                    check_signature_shares, coordinator_state_machine, empty_private_shares,
+                    empty_public_shares, end_begin_digest_mismatch, equal_after_save_load,
+                    equivocating_private_shares, equivocating_public_shares, feedback_messages,
+                    feedback_mutated_messages, invalid_nonce, new_coordinator,
+                    private_begin_digest_mismatch, run_dkg, run_dkg_sign, run_sign, setup,
+                    sign_request_with_wrong_key_ids, start_dkg_round, start_signing_round,
+                    verify_packet_sigs, HeldKey,
                 },
                 Config, Coordinator as CoordinatorTrait, State,
             },
@@ -2666,6 +2662,11 @@ pub mod test {
     #[test]
     fn verify_packet_sigs_v2() {
         verify_packet_sigs::<FrostCoordinator<v2::Aggregator>, v2::Signer>();
+    }
+
+    #[test]
+    fn bad_message_private_key_v2() {
+        bad_message_private_key::<FrostCoordinator<v2::Aggregator>>();
     }
 
     #[test]
