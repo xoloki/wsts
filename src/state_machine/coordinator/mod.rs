@@ -484,7 +484,11 @@ pub struct SavedState {
     pub dkg_end_start: Option<Instant>,
     /// start time for SignatureShareRequest
     pub sign_start: Option<Instant>,
-    /// set of malicious signers during signing round
+    /// Signers marked as malicious in a signing round, whose nonces the FIRE coordinator ignores.
+    ///
+    /// A signer is marked if a signing round times out waiting for its signature share, which also
+    /// happens to an honest signer that is slow or offline.  The coordinator never clears the
+    /// mark.  To let a signer sign again, remove it here and load the state.
     pub malicious_signer_ids: HashSet<u32>,
     /// set of malicious signers during dkg round
     pub malicious_dkg_signer_ids: HashSet<u32>,
@@ -594,7 +598,9 @@ pub mod fire;
 pub mod test {
     use hashbrown::{HashMap, HashSet};
     use rand_core::OsRng;
-    use std::{sync::Once, time::Duration};
+    use std::sync::Once;
+    #[cfg(test)]
+    use std::time::Duration;
     use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
     use crate::{
@@ -620,6 +626,36 @@ pub mod test {
     };
 
     static INIT: Once = Once::new();
+
+    /// The five timeouts have one type, so nothing else notices if two of them are swapped
+    #[test]
+    fn config_with_timeouts() {
+        let [public, private, end, nonce, sign] = [1, 2, 3, 4, 5].map(Duration::from_secs);
+        let key = Scalar::random(&mut OsRng);
+        let config = Config::with_timeouts(
+            10,
+            40,
+            28,
+            36,
+            key,
+            Some(public),
+            Some(private),
+            Some(end),
+            Some(nonce),
+            Some(sign),
+            PublicKeys::default(),
+        );
+        let expected = Config {
+            dkg_threshold: 36,
+            dkg_public_timeout: Some(public),
+            dkg_private_timeout: Some(private),
+            dkg_end_timeout: Some(end),
+            nonce_timeout: Some(nonce),
+            sign_timeout: Some(sign),
+            ..Config::new(10, 40, 28, key)
+        };
+        assert!(config == expected);
+    }
 
     pub fn new_coordinator<Coordinator: CoordinatorTrait>() {
         let mut rng = OsRng;
@@ -914,16 +950,7 @@ pub mod test {
         num_signers: u32,
         keys_per_signer: u32,
     ) -> (Vec<Coordinator>, Vec<Signer<SignerType>>) {
-        setup_with_timeouts::<Coordinator, SignerType>(
-            num_signers,
-            keys_per_signer,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
+        setup_with::<Coordinator, SignerType>(num_signers, keys_per_signer, false)
     }
 
     /// Set up coordinators and signers with packet signature verification on.
@@ -935,31 +962,12 @@ pub mod test {
         num_signers: u32,
         keys_per_signer: u32,
     ) -> (Vec<Coordinator>, Vec<Signer<SignerType>>) {
-        setup_with_timeouts::<Coordinator, SignerType>(
-            num_signers,
-            keys_per_signer,
-            None,
-            None,
-            None,
-            None,
-            None,
-            true,
-        )
+        setup_with::<Coordinator, SignerType>(num_signers, keys_per_signer, true)
     }
 
-    // Eight positional parameters, five of them bare Option<Duration>. The
-    // right fix is to group the timeouts into a struct, but that churns an
-    // exported harness signature for its own reasons, so it is left as a
-    // follow-up rather than bundled in here.
-    #[allow(clippy::too_many_arguments)]
-    pub fn setup_with_timeouts<Coordinator: CoordinatorTrait, SignerType: SignerTrait>(
+    fn setup_with<Coordinator: CoordinatorTrait, SignerType: SignerTrait>(
         num_signers: u32,
         keys_per_signer: u32,
-        dkg_public_timeout: Option<Duration>,
-        dkg_private_timeout: Option<Duration>,
-        dkg_end_timeout: Option<Duration>,
-        nonce_timeout: Option<Duration>,
-        sign_timeout: Option<Duration>,
         verify_packet_sigs: bool,
     ) -> (Vec<Coordinator>, Vec<Signer<SignerType>>) {
         INIT.call_once(|| {
@@ -1029,21 +1037,12 @@ pub mod test {
         let coordinators = key_pairs
             .into_iter()
             .map(|(private_key, _public_key)| {
-                let mut config = Config::with_timeouts(
-                    num_signers,
-                    num_keys,
-                    threshold,
+                Coordinator::new(Config {
                     dkg_threshold,
-                    private_key,
-                    dkg_public_timeout,
-                    dkg_private_timeout,
-                    dkg_end_timeout,
-                    nonce_timeout,
-                    sign_timeout,
-                    public_keys.clone(),
-                );
-                config.verify_packet_sigs = verify_packet_sigs;
-                Coordinator::new(config)
+                    public_keys: public_keys.clone(),
+                    verify_packet_sigs,
+                    ..Config::new(num_signers, num_keys, threshold, private_key)
+                })
             })
             .collect::<Vec<Coordinator>>();
         (coordinators, signers)
@@ -2690,8 +2689,10 @@ pub mod test {
         }
     }
 
+    #[cfg(any(test, feature = "testing-btc"))]
     use crate::btc::UnsignedTx;
 
+    #[cfg(any(test, feature = "testing-btc"))]
     use bitcoin::{
         blockdata::script::Builder,
         opcodes::all::*,
@@ -2701,6 +2702,7 @@ pub mod test {
     };
 
     /// Create a taproot transaction with key and script spends, then sign/verify each spend path
+    #[cfg(any(test, feature = "testing-btc"))]
     pub fn btc_sign_verify<Coordinator: CoordinatorTrait, SignerType: SignerTrait>(
         num_signers: u32,
         keys_per_signer: u32,
