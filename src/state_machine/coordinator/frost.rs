@@ -871,6 +871,20 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 warn!(signer_id = %nonce_response.signer_id, "Nonce response key_ids contain duplicates");
                 return Ok(());
             }
+            // Leave a signer that sent too many or too few nonces out of the signing round: relaying
+            // its response would make every signer refuse the request
+            let expected =
+                Aggregator::nonce_party_ids(nonce_response.signer_id, &nonce_response.key_ids)
+                    .len();
+            if nonce_response.nonces.len() != expected {
+                warn!(
+                    signer_id = %nonce_response.signer_id,
+                    %expected,
+                    got = %nonce_response.nonces.len(),
+                    "NonceResponse rejected: wrong number of nonces"
+                );
+                return Ok(());
+            }
 
             for nonce in &nonce_response.nonces {
                 if !nonce.is_valid() {
@@ -1113,11 +1127,10 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
 
     #[allow(non_snake_case)]
     fn compute_aggregate_nonce(&self) -> Result<Point, Error> {
-        // XXX this needs to be key_ids for v1 and signer_ids for v2
         let party_ids = self
             .public_nonces
             .values()
-            .flat_map(|pn| pn.key_ids.clone())
+            .flat_map(|pn| Aggregator::nonce_party_ids(pn.signer_id, &pn.key_ids))
             .collect::<Vec<u32>>();
         let nonces = self
             .public_nonces
@@ -1126,7 +1139,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             .collect::<Vec<PublicNonce>>();
         let group_key = self.signing_key()?.aggregate_public_key;
         let (_, aggregate_nonce) =
-            compute::intermediate(&self.message, group_key, &party_ids, &nonces);
+            compute::intermediate(&self.message, group_key, &party_ids, &nonces)?;
 
         Ok(aggregate_nonce)
     }
@@ -3066,5 +3079,53 @@ pub mod test {
             FrostCoordinator<v2::Aggregator>,
             v2::Signer,
         >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn wrong_nonce_count_excludes_the_signer_v1() {
+        crate::state_machine::coordinator::test::wrong_nonce_count_excludes_the_signer::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn wrong_nonce_count_excludes_the_signer_v2() {
+        crate::state_machine::coordinator::test::wrong_nonce_count_excludes_the_signer::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn aggregate_nonce_is_the_signatures_v1() {
+        aggregate_nonce_is_the_signatures::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn aggregate_nonce_is_the_signatures_v2() {
+        aggregate_nonce_is_the_signatures::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// The aggregate nonce that the coordinator computes and logs once it has the nonces is the one
+    /// in the signature
+    fn aggregate_nonce_is_the_signatures<Aggregator: AggregatorTrait, SignerType: SignerTrait>() {
+        let (mut coordinators, mut signers) =
+            run_dkg::<FrostCoordinator<Aggregator>, SignerType>(5, 2);
+        let result = crate::state_machine::coordinator::test::run_sign(
+            &mut coordinators,
+            &mut signers,
+            b"nonce",
+            SignatureType::Frost,
+        );
+        let OperationResult::Sign(signature) = result else {
+            panic!("expected a signature, got {result:?}");
+        };
+        assert_eq!(
+            coordinators[0].compute_aggregate_nonce().unwrap(),
+            signature.R
+        );
     }
 }

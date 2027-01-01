@@ -17,7 +17,7 @@ use crate::{
         point::{Error as PointError, Point, G},
         scalar::Scalar,
     },
-    errors::{DkgError, EncryptionError},
+    errors::{DkgError, EncryptionError, NonceError},
     net::{
         dkg_private_shares_digest, dkg_public_shares_digest, BadPrivateShare, DkgBegin, DkgEnd,
         DkgEndBegin, DkgFailure, DkgPrivateBegin, DkgPrivateShares, DkgPrivateSharesDone,
@@ -96,6 +96,9 @@ pub enum Error {
     /// A nonce response was invalid
     #[error("InvalidNonceResponse")]
     InvalidNonceResponse,
+    /// The nonces of a signing round could not be combined
+    #[error("Nonce error: {0}")]
+    Nonce(#[from] NonceError),
     /// A signature share was invalid
     #[error("InvalidSignatureShare")]
     InvalidSignatureShare,
@@ -1162,6 +1165,21 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
                 );
                 return Err(Error::InvalidNonceResponse);
             }
+            // Nonces are paired with parties by position over the whole request, so one signer
+            // with too many or too few would shift those of the signers after it
+            let expected =
+                SignerType::nonce_party_ids(nonce_response.signer_id, &nonce_response.key_ids)
+                    .len();
+            if nonce_response.nonces.len() != expected {
+                warn!(
+                    signer_id = %self.signer_id,
+                    nonce_signer_id = %nonce_response.signer_id,
+                    %expected,
+                    got = %nonce_response.nonces.len(),
+                    "SignatureShareRequest carries a NonceResponse with the wrong number of nonces"
+                );
+                return Err(Error::InvalidNonceResponse);
+            }
         }
 
         debug!(signer_id = %self.signer_id, "received a valid SignatureShareRequest");
@@ -1181,10 +1199,12 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             };
             let signature_shares = match sign_request.signature_type {
                 SignatureType::Taproot(merkle_root) => {
-                    signer.sign_taproot(msg, &signer_ids, &key_ids, &nonces, merkle_root)
+                    signer.sign_taproot(msg, &signer_ids, &key_ids, &nonces, merkle_root)?
                 }
-                SignatureType::Schnorr => signer.sign_schnorr(msg, &signer_ids, &key_ids, &nonces),
-                SignatureType::Frost => signer.sign(msg, &signer_ids, &key_ids, &nonces),
+                SignatureType::Schnorr => {
+                    signer.sign_schnorr(msg, &signer_ids, &key_ids, &nonces)?
+                }
+                SignatureType::Frost => signer.sign(msg, &signer_ids, &key_ids, &nonces)?,
             };
 
             signer.gen_nonces(&network_private_key, rng);

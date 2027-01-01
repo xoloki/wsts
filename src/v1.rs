@@ -15,7 +15,7 @@ use crate::{
         point::{Point, G},
         scalar::Scalar,
     },
-    errors::{AggregatorError, DkgError},
+    errors::{AggregatorError, DkgError, NonceError},
     schnorr::ID,
     taproot::SchnorrProof,
     traits,
@@ -235,24 +235,25 @@ impl Party {
     }
 
     /// Sign `msg` with this party's share of the group private key, using the set of `signers` and corresponding `nonces`
-    pub fn sign(&self, msg: &[u8], signers: &[u32], nonces: &[PublicNonce]) -> SignatureShare {
-        let (_, aggregate_nonce) = compute::intermediate(msg, self.group_key, signers, nonces);
-        let commitment_list: Vec<(Scalar, PublicNonce)> = signers
-            .iter()
-            .zip(nonces)
-            .map(|(id, nonce)| (Scalar::from(*id), nonce.clone()))
-            .collect();
+    pub fn sign(
+        &self,
+        msg: &[u8],
+        signers: &[u32],
+        nonces: &[PublicNonce],
+    ) -> Result<SignatureShare, NonceError> {
+        let (_, aggregate_nonce) = compute::intermediate(msg, self.group_key, signers, nonces)?;
+        let commitment_list = compute::commitment_list(signers, nonces)?;
         let mut z = &self.nonce.d
             + &self.nonce.e * compute::binding(&self.id(), self.group_key, &commitment_list, msg);
         z += compute::challenge(&self.group_key, &aggregate_nonce, msg)
             * &self.private_key
             * compute::lambda(self.id, signers);
 
-        SignatureShare {
+        Ok(SignatureShare {
             id: self.id,
             z_i: z,
             key_ids: vec![self.id],
-        }
+        })
     }
 
     /// Sign `msg` with this party's share of the group private key, using the set of `signers` and corresponding `nonces` with a precomputed `aggregate_nonce`
@@ -262,7 +263,7 @@ impl Party {
         signers: &[u32],
         nonces: &[PublicNonce],
         aggregate_nonce: &Point,
-    ) -> SignatureShare {
+    ) -> Result<SignatureShare, NonceError> {
         self.sign_precomputed_with_tweak(msg, signers, nonces, aggregate_nonce, None)
     }
 
@@ -277,12 +278,8 @@ impl Party {
         nonces: &[PublicNonce],
         aggregate_nonce: &Point,
         tweak: Option<Scalar>,
-    ) -> SignatureShare {
-        let commitment_list: Vec<(Scalar, PublicNonce)> = signers
-            .iter()
-            .zip(nonces)
-            .map(|(id, nonce)| (Scalar::from(*id), nonce.clone()))
-            .collect();
+    ) -> Result<SignatureShare, NonceError> {
+        let commitment_list = compute::commitment_list(signers, nonces)?;
         let mut r = &self.nonce.d
             + &self.nonce.e * compute::binding(&self.id(), self.group_key, &commitment_list, msg);
         if tweak.is_some() && !aggregate_nonce.has_even_y() {
@@ -319,11 +316,11 @@ impl Party {
 
         let z = r + cx;
 
-        SignatureShare {
+        Ok(SignatureShare {
             id: self.id,
             z_i: z,
             key_ids: vec![self.id],
-        }
+        })
     }
 }
 
@@ -351,10 +348,6 @@ impl Aggregator {
         sig_shares: &[SignatureShare],
         tweak: Option<Scalar>,
     ) -> Result<(Point, Signature), AggregatorError> {
-        if nonces.len() != sig_shares.len() {
-            return Err(AggregatorError::BadNonceLen(nonces.len(), sig_shares.len()));
-        }
-
         let signers: Vec<u32> = sig_shares.iter().map(|ss| ss.id).collect();
         let mut z = Scalar::zero();
         let mut cx_sign = Scalar::one();
@@ -369,7 +362,7 @@ impl Aggregator {
             }
             _ => aggregate_public_key,
         };
-        let (_Rs, R) = compute::intermediate(msg, aggregate_public_key, &signers, nonces);
+        let (_Rs, R) = compute::intermediate(msg, aggregate_public_key, &signers, nonces)?;
         let c = compute::challenge(&tweaked_public_key, &R, msg);
 
         for sig_share in sig_shares {
@@ -398,10 +391,6 @@ impl Aggregator {
         sig_shares: &[SignatureShare],
         tweak: Option<Scalar>,
     ) -> AggregatorError {
-        if nonces.len() != sig_shares.len() {
-            return AggregatorError::BadNonceLen(nonces.len(), sig_shares.len());
-        }
-
         let signers: Vec<u32> = sig_shares.iter().map(|ss| ss.id).collect();
         let mut bad_party_keys = Vec::new();
         let mut bad_party_sigs = Vec::new();
@@ -412,7 +401,10 @@ impl Aggregator {
             }
             _ => aggregate_public_key,
         };
-        let (Rs, R) = compute::intermediate(msg, aggregate_public_key, &signers, nonces);
+        let (Rs, R) = match compute::intermediate(msg, aggregate_public_key, &signers, nonces) {
+            Ok(intermediate) => intermediate,
+            Err(e) => return e.into(),
+        };
         let c = compute::challenge(&tweaked_public_key, &R, msg);
         let mut r_sign = Scalar::one();
         let mut cx_sign = Scalar::one();
@@ -475,6 +467,10 @@ impl traits::Aggregator for Aggregator {
         signer_key_ids: &HashMap<u32, HashSet<u32>>,
     ) -> bool {
         <Signer as traits::Signer>::validate_party_id(signer_id, party_id, signer_key_ids)
+    }
+
+    fn nonce_party_ids(signer_id: u32, key_ids: &[u32]) -> Vec<u32> {
+        <Signer as traits::Signer>::nonce_party_ids(signer_id, key_ids)
     }
 
     /// Initialize the Aggregator polynomial
@@ -737,8 +733,12 @@ impl traits::Signer for Signer {
         _signer_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> (Vec<Point>, Point) {
+    ) -> Result<(Vec<Point>, Point), NonceError> {
         compute::intermediate(msg, self.group_key, key_ids, nonces)
+    }
+
+    fn nonce_party_ids(_signer_id: u32, key_ids: &[u32]) -> Vec<u32> {
+        key_ids.to_vec()
     }
 
     fn validate_party_id(
@@ -758,14 +758,8 @@ impl traits::Signer for Signer {
         _signer_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> Vec<SignatureShare> {
-        let aggregate_nonce = match compute::aggregate_nonce(msg, self.group_key, key_ids, nonces) {
-            Ok(aggregate_nonce) => aggregate_nonce,
-            Err(e) => {
-                warn!("Unable to compute the aggregate nonce ({e:?}): key IDs and nonces may disagree in length; refusing to sign");
-                return Vec::new();
-            }
-        };
+    ) -> Result<Vec<SignatureShare>, NonceError> {
+        let aggregate_nonce = compute::aggregate_nonce(msg, self.group_key, key_ids, nonces)?;
         self.parties
             .iter()
             .map(|p| p.sign_precomputed(msg, key_ids, nonces, &aggregate_nonce))
@@ -779,14 +773,8 @@ impl traits::Signer for Signer {
         key_ids: &[u32],
         nonces: &[PublicNonce],
         merkle_root: Option<[u8; 32]>,
-    ) -> Vec<SignatureShare> {
-        let aggregate_nonce = match compute::aggregate_nonce(msg, self.group_key, key_ids, nonces) {
-            Ok(aggregate_nonce) => aggregate_nonce,
-            Err(e) => {
-                warn!("Unable to compute the aggregate nonce ({e:?}): key IDs and nonces may disagree in length; refusing to sign");
-                return Vec::new();
-            }
-        };
+    ) -> Result<Vec<SignatureShare>, NonceError> {
+        let aggregate_nonce = compute::aggregate_nonce(msg, self.group_key, key_ids, nonces)?;
         let tweak = compute::tweak(&self.parties[0].group_key, merkle_root);
         self.parties
             .iter()
@@ -802,14 +790,8 @@ impl traits::Signer for Signer {
         _signer_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> Vec<SignatureShare> {
-        let aggregate_nonce = match compute::aggregate_nonce(msg, self.group_key, key_ids, nonces) {
-            Ok(aggregate_nonce) => aggregate_nonce,
-            Err(e) => {
-                warn!("Unable to compute the aggregate nonce ({e:?}): key IDs and nonces may disagree in length; refusing to sign");
-                return Vec::new();
-            }
-        };
+    ) -> Result<Vec<SignatureShare>, NonceError> {
+        let aggregate_nonce = compute::aggregate_nonce(msg, self.group_key, key_ids, nonces)?;
         self.parties
             .iter()
             .map(|p| {
@@ -885,7 +867,7 @@ pub mod test_helpers {
             .collect();
         let shares = signers
             .iter()
-            .flat_map(|s| s.sign(msg, &ids, &ids, &nonces))
+            .flat_map(|s| s.sign(msg, &ids, &ids, &nonces).unwrap())
             .collect();
 
         (nonces, shares)
@@ -1076,5 +1058,11 @@ mod tests {
     /// A commitment whose proof was made by another party must be rejected during DKG
     fn compute_secrets_copied_commitment() {
         crate::traits::test_helpers::run_compute_secrets_copied_commitment::<v1::Signer>()
+    }
+
+    #[test]
+    /// A number of nonces other than one for each party must be refused, not cut short
+    fn sign_with_wrong_nonce_count() {
+        crate::traits::test_helpers::run_sign_with_wrong_nonce_count::<v1::Signer, v1::Aggregator>()
     }
 }

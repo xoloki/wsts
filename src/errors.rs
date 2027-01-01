@@ -36,12 +36,23 @@ impl From<TryFromIntError> for DkgError {
 }
 
 #[derive(Error, Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// Errors which can happen when combining the nonces of a signing round
+pub enum NonceError {
+    #[error("bad number of nonces (expected {0}, one for each party, got {1})")]
+    /// There was not exactly one nonce for each party
+    BadCount(usize, usize),
+    #[error("point error {0:?}")]
+    /// An error during point operations
+    Point(#[from] PointError),
+}
+
+#[derive(Error, Debug, Clone, Serialize, Deserialize, PartialEq)]
 /// Errors which can happen during signature aggregation
 pub enum AggregatorError {
     #[error("bad poly commitments {0:?}")]
     /// The polynomial commitments which failed verification or were the wrong size
     BadPolyCommitments(Vec<Scalar>),
-    #[error("bad nonce length (expected {0} got {1}")]
+    #[error("bad nonce length (expected {0} got {1})")]
     /// The nonce length was the wrong size
     BadNonceLen(usize, usize),
     #[error("bad party keys from {0:?}")]
@@ -53,9 +64,21 @@ pub enum AggregatorError {
     #[error("bad group sig")]
     /// The aggregate group signature failed to verify
     BadGroupSig,
+    #[error("point error {0:?}")]
+    /// An error during point operations
+    Point(#[from] PointError),
     #[error("integer conversion error")]
     /// An error during integer conversion operations
     TryFromInt,
+}
+
+impl From<NonceError> for AggregatorError {
+    fn from(e: NonceError) -> Self {
+        match e {
+            NonceError::BadCount(expected, got) => Self::BadNonceLen(expected, got),
+            NonceError::Point(e) => Self::Point(e),
+        }
+    }
 }
 
 impl From<TryFromIntError> for AggregatorError {

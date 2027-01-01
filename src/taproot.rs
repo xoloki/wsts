@@ -141,7 +141,10 @@ pub mod test_helpers {
         let (signer_ids, key_ids, nonces) = sign_params(signers, rng);
         let shares = signers
             .iter()
-            .flat_map(|s| s.sign_taproot(msg, &signer_ids, &key_ids, &nonces, merkle_root))
+            .flat_map(|s| {
+                s.sign_taproot(msg, &signer_ids, &key_ids, &nonces, merkle_root)
+                    .unwrap()
+            })
             .collect();
 
         (nonces, shares)
@@ -156,7 +159,7 @@ pub mod test_helpers {
         let (signer_ids, key_ids, nonces) = sign_params(signers, rng);
         let shares = signers
             .iter()
-            .flat_map(|s| s.sign_schnorr(msg, &signer_ids, &key_ids, &nonces))
+            .flat_map(|s| s.sign_schnorr(msg, &signer_ids, &key_ids, &nonces).unwrap())
             .collect();
 
         (nonces, shares)

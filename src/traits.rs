@@ -8,7 +8,7 @@ use std::fmt;
 use crate::{
     common::{MerkleRoot, Nonce, PolyCommitment, PublicNonce, Signature, SignatureShare},
     curve::{point::Point, scalar::Scalar},
-    errors::{AggregatorError, DkgError},
+    errors::{AggregatorError, DkgError, NonceError},
     taproot::SchnorrProof,
 };
 
@@ -121,7 +121,11 @@ pub trait Signer: Clone + Debug + PartialEq {
         signer_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> (Vec<Point>, Point);
+    ) -> Result<(Vec<Point>, Point), NonceError>;
+
+    /// The parties that the nonces of the signer `signer_id`, with the keys `key_ids`, are for, in
+    /// the order the nonces are sent.  A signer sends exactly one nonce for each.
+    fn nonce_party_ids(signer_id: u32, key_ids: &[u32]) -> Vec<u32>;
 
     /// Validate that signer_id owns party_id
     fn validate_party_id(
@@ -130,14 +134,15 @@ pub trait Signer: Clone + Debug + PartialEq {
         signer_key_ids: &HashMap<u32, HashSet<u32>>,
     ) -> bool;
 
-    /// Sign `msg` using all this signer's keys
+    /// Sign `msg` using all this signer's keys.  This and the other signing functions fail if
+    /// `nonces` does not hold exactly one nonce for each party.
     fn sign(
         &self,
         msg: &[u8],
         signer_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> Vec<SignatureShare>;
+    ) -> Result<Vec<SignatureShare>, NonceError>;
 
     /// Sign `msg` using all this signer's keys
     fn sign_schnorr(
@@ -146,7 +151,7 @@ pub trait Signer: Clone + Debug + PartialEq {
         signer_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> Vec<SignatureShare>;
+    ) -> Result<Vec<SignatureShare>, NonceError>;
 
     /// Sign `msg` using all this signer's keys and a tweaked public key
     fn sign_taproot(
@@ -156,7 +161,7 @@ pub trait Signer: Clone + Debug + PartialEq {
         key_ids: &[u32],
         nonces: &[PublicNonce],
         merkle_root: Option<MerkleRoot>,
-    ) -> Vec<SignatureShare>;
+    ) -> Result<Vec<SignatureShare>, NonceError>;
 }
 
 /// A trait which provides a common `Aggregator` interface for `v1` and `v2`
@@ -172,6 +177,10 @@ pub trait Aggregator: Clone + Debug + PartialEq {
         party_id: u32,
         signer_key_ids: &HashMap<u32, HashSet<u32>>,
     ) -> bool;
+
+    /// The parties that a signer's nonces are for, by the same rule as `Signer::nonce_party_ids`.
+    /// The coordinators use this to refuse a response with any other number of nonces.
+    fn nonce_party_ids(signer_id: u32, key_ids: &[u32]) -> Vec<u32>;
 
     /// Initialize an Aggregator with the passed polynomial commitments
     fn init(&mut self, poly_comms: &HashMap<u32, PolyCommitment>) -> Result<(), AggregatorError>;
@@ -214,7 +223,12 @@ pub mod test_helpers {
     use hashbrown::HashMap;
     use rand_core::{CryptoRng, RngCore};
 
-    use crate::{common::PolyCommitment, errors::DkgError, traits::Scalar, util::create_rng};
+    use crate::{
+        common::PolyCommitment,
+        errors::{AggregatorError, DkgError, NonceError},
+        traits::Scalar,
+        util::create_rng,
+    };
 
     /// Run DKG on the passed signers
     pub fn dkg<RNG: RngCore + CryptoRng, Signer: super::Signer>(
@@ -518,5 +532,69 @@ pub mod test_helpers {
         }
 
         assert!(!secret_errors.is_empty());
+    }
+
+    /// Every signing function, and the aggregator, refuse a number of nonces other than one for
+    /// each party, instead of leaving some out
+    #[allow(non_snake_case)]
+    pub fn run_sign_with_wrong_nonce_count<Signer: super::Signer, Aggregator: super::Aggregator>() {
+        let mut rng = create_rng();
+        let key_ids: Vec<Vec<u32>> = vec![vec![1, 2], vec![3, 4], vec![5, 6]];
+        let mut signers: Vec<Signer> = (0u32..)
+            .zip(&key_ids)
+            .map(|(id, key_ids)| Signer::new(id, key_ids, 3, 6, 5, &mut rng))
+            .collect();
+        let polys = dkg(&mut signers, &mut rng).unwrap();
+        let mut aggregator = Aggregator::new(6, 5);
+        aggregator.init(&polys).unwrap();
+
+        let secret_key = Scalar::random(&mut rng);
+        let signer_ids = [0, 1, 2];
+        let all_key_ids: Vec<u32> = key_ids.concat();
+        let mut nonces = Vec::new();
+        for (signer, key_ids) in signers.iter_mut().zip(&key_ids) {
+            let signer_nonces = signer.gen_nonces(&secret_key, &mut rng);
+            let parties = Signer::nonce_party_ids(signer.get_id(), key_ids);
+            assert_eq!(signer_nonces.len(), parties.len());
+            assert_eq!(
+                parties,
+                Aggregator::nonce_party_ids(signer.get_id(), key_ids)
+            );
+            nonces.extend(signer_nonces);
+        }
+        let parties = nonces.len();
+        let msg = b"msg";
+        let shares: Vec<_> = signers
+            .iter()
+            .flat_map(|s| s.sign(msg, &signer_ids, &all_key_ids, &nonces).unwrap())
+            .collect();
+        aggregator
+            .sign(msg, &nonces, &shares, &all_key_ids)
+            .unwrap();
+
+        let mut longer = nonces.clone();
+        longer.push(nonces[0].clone());
+        for bad in [&nonces[1..], &longer[..], &[]] {
+            let expected = NonceError::BadCount(parties, bad.len());
+            for signer in &signers {
+                let results = [
+                    signer.sign(msg, &signer_ids, &all_key_ids, bad),
+                    signer.sign_schnorr(msg, &signer_ids, &all_key_ids, bad),
+                    signer.sign_taproot(msg, &signer_ids, &all_key_ids, bad, None),
+                ];
+                for result in results {
+                    assert_eq!(result.unwrap_err(), expected);
+                }
+                let result = signer.compute_intermediate(msg, &signer_ids, &all_key_ids, bad);
+                assert_eq!(result.unwrap_err(), expected);
+            }
+            let expected = AggregatorError::BadNonceLen(parties, bad.len());
+            let result = aggregator.sign(msg, bad, &shares, &all_key_ids);
+            assert_eq!(result.unwrap_err(), expected);
+            let result = aggregator.sign_schnorr(msg, bad, &shares, &all_key_ids);
+            assert_eq!(result.unwrap_err(), expected);
+            let result = aggregator.sign_taproot(msg, bad, &shares, &all_key_ids, None);
+            assert_eq!(result.unwrap_err(), expected);
+        }
     }
 }
