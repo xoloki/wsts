@@ -10,6 +10,7 @@ use crate::{
     net::{DkgEnd, DkgPrivateShares, DkgPublicShares, NonceResponse, Packet, SignatureType},
     state_machine::{DkgFailure, OperationResult, PublicKeys, StateMachine},
     taproot::SchnorrProof,
+    traits::Aggregator as AggregatorTrait,
 };
 use core::{cmp::PartialEq, fmt::Debug, num::TryFromIntError};
 use hashbrown::{HashMap, HashSet};
@@ -107,6 +108,10 @@ pub enum Error {
     /// A signer's DKG public shares failed verification, or were for a party the signer doesn't
     /// own or for the same party twice, and were refused at receipt
     DkgPublicSharesInvalid(u32),
+    #[error("DKG private shares from signer {0} were refused as invalid")]
+    /// A signer's DKG private shares were for a party the signer doesn't own or for the same party
+    /// twice, and were refused at receipt
+    DkgPrivateSharesInvalid(u32),
     /// Signers acknowledged a different set of DKG private shares than the coordinator accepted
     #[error("DKG private shares digest mismatch from signers {0:?}")]
     DkgPrivateSharesMismatch(Vec<u32>),
@@ -556,6 +561,28 @@ pub trait Coordinator: Clone + Debug + PartialEq + StateMachine<State, Error> {
 
     /// Abandon any DKG or signing round in progress and return to `Idle`.  The key is kept.
     fn reset(&mut self);
+}
+
+/// Why the signers ignore this `DkgPrivateShares`, if they do: it names a party its sender doesn't
+/// own, or a party twice.
+///
+/// A coordinator must refuse every DKG message that the signers ignore.  If it accepts one, it
+/// waits for signers to acknowledge a message that none of them has, and the round fails for all
+/// of them and not only for the sender.
+fn private_shares_refusal<Aggregator: AggregatorTrait>(
+    dkg_private_shares: &DkgPrivateShares,
+    signer_key_ids: &HashMap<u32, HashSet<u32>>,
+) -> Option<&'static str> {
+    let mut party_ids = HashSet::new();
+    for (party_id, _) in &dkg_private_shares.shares {
+        if !Aggregator::signer_owns_party(dkg_private_shares.signer_id, *party_id, signer_key_ids) {
+            return Some("signer doesn't own a party it names");
+        }
+        if !party_ids.insert(*party_id) {
+            return Some("names a party twice");
+        }
+    }
+    None
 }
 
 /// The coordinator for the FROST algorithm
@@ -4084,6 +4111,46 @@ pub mod test {
                 "{name}: {results:?}"
             );
         }
+    }
+
+    /// The DKG messages that signers ignore and that the coordinators must refuse as well.  Each
+    /// changes what a signer sends; the flag says whether it is a `DkgPublicShares`.
+    pub type ShareTamper = fn(&mut Message);
+    pub const REFUSED_SHARES: [(&str, bool, ShareTamper); 3] = [
+        ("bad kex_proof", true, |msg| {
+            if let Message::DkgPublicShares(shares) = msg {
+                shares.kex_proof.s += Scalar::from(1);
+            }
+        }),
+        ("private shares for another signer's party", false, |msg| {
+            if let Message::DkgPrivateShares(shares) = msg {
+                // party 3 is a key of signer 1 in v1, and signer 3 in v2
+                let (_, extra) = shares.shares[0].clone();
+                shares.shares.push((3, extra));
+            }
+        }),
+        ("private shares for a party twice", false, |msg| {
+            if let Message::DkgPrivateShares(shares) = msg {
+                shares.shares.push(shares.shares[0].clone());
+            }
+        }),
+    ];
+
+    /// Run a DKG round in which signer 0 sends the changed messages, until nothing more is sent
+    pub fn drive_with_tamper<Coordinator: CoordinatorTrait, SignerType: SignerTrait>(
+        coordinators: &mut [Coordinator],
+        signers: &mut [Signer<SignerType>],
+        messages: &[Packet],
+        tamper: ShareTamper,
+    ) -> Vec<OperationResult> {
+        drive(coordinators, signers, messages, |signer, mut packets| {
+            if signer.signer_id == 0 {
+                packets
+                    .iter_mut()
+                    .for_each(|packet| tamper(&mut packet.msg));
+            }
+            packets
+        })
     }
 
     /// Send `request` to every signer and return their replies

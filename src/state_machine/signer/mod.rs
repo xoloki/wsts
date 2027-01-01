@@ -1648,6 +1648,8 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             return Ok(vec![]);
         };
 
+        // The coordinators refuse the same messages.  A check added here must be added there too, or a
+        // round that has such a message fails for everyone.
         if !dkg_public_shares.kex_verify() {
             warn!(signer_id = %dkg_public_shares.signer_id, "received DkgPublicShares with invalid kex_proof");
             return Ok(vec![]);
@@ -1709,13 +1711,20 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             return Ok(vec![]);
         };
 
+        // The coordinators refuse the same messages, in `private_shares_refusal`.  A check added
+        // here must be added there too, or a round that has such a message fails for everyone.
+        let mut party_ids = HashSet::new();
         for (party_id, _shares) in &dkg_private_shares.shares {
             if !SignerType::validate_party_id(
                 src_signer_id,
                 *party_id,
                 &self.public_keys.signer_key_ids,
             ) {
-                warn!("Signer {src_signer_id} sent a polynomial commitment for party {party_id}");
+                warn!("Signer {src_signer_id} sent private shares for party {party_id}, which it doesn't own");
+                return Ok(vec![]);
+            }
+            if !party_ids.insert(*party_id) {
+                warn!("Signer {src_signer_id} sent private shares for party {party_id} twice");
                 return Ok(vec![]);
             }
         }

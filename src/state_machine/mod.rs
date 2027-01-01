@@ -72,6 +72,11 @@ pub enum DkgError {
     /// with only a log line to say why.
     #[error("DKG public shares from signer {0} were refused as invalid")]
     DkgPublicSharesInvalid(u32),
+    /// The coordinator refused a signer's DKG private shares at receipt
+    ///
+    /// The private-share twin of `DkgPublicSharesInvalid`, reported for the same reason.
+    #[error("DKG private shares from signer {0} were refused as invalid")]
+    DkgPrivateSharesInvalid(u32),
     /// DKG end failure
     #[error("DKG end failure")]
     DkgEndFailure {

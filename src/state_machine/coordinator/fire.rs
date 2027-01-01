@@ -18,8 +18,8 @@ use crate::{
     },
     state_machine::{
         coordinator::{
-            Config, Coordinator as CoordinatorTrait, Error, KeyState, SavedState, SignRoundInfo,
-            State,
+            private_shares_refusal, Config, Coordinator as CoordinatorTrait, Error, KeyState,
+            SavedState, SignRoundInfo, State,
         },
         DkgError, OperationResult, SignError, SignRound, StateMachine,
     },
@@ -708,6 +708,16 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 return Ok(());
             }
 
+            // The signers ignore a message whose key exchange proof is bad, so accepting it would
+            // leave them all waiting for it
+            if !dkg_public_shares.kex_verify() {
+                warn!(
+                    signer_id = %dkg_public_shares.signer_id,
+                    "DkgPublicShares rejected: bad kex_proof"
+                );
+                return Ok(());
+            }
+
             // A party has one polynomial commitment.  A message that names a party twice is
             // refused whole, as the sender has not said which commitment is the party's.
             let mut party_ids = HashSet::new();
@@ -841,6 +851,18 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                 .contains_key(&dkg_private_shares.signer_id);
             if has_received_shares {
                 info!(signer_id = %dkg_private_shares.signer_id, "received duplicate DkgPrivateShares");
+                return Ok(());
+            }
+
+            // Go on without this sender after the timeout, if there are enough others
+            if let Some(refused) = private_shares_refusal::<Aggregator>(
+                dkg_private_shares,
+                &self.config.public_keys.signer_key_ids,
+            ) {
+                warn!(
+                    signer_id = %dkg_private_shares.signer_id,
+                    "DkgPrivateShares rejected: {refused}"
+                );
                 return Ok(());
             }
 
@@ -2530,11 +2552,16 @@ pub mod test {
         let mut coordinator: FireCoordinator<Aggregator> = coordinators[0].clone();
 
         coordinator.state = State::DkgPrivateGather;
+        // a party of signer 0: its key in v1, itself in v2
+        let signer_key_ids = &coordinator.config.public_keys.signer_key_ids;
+        let party_id = (0..2)
+            .find(|id| Aggregator::signer_owns_party(0, *id, signer_key_ids))
+            .unwrap();
 
         let private_share = DkgPrivateShares {
             dkg_id: 0,
             signer_id: 0,
-            shares: vec![(1, HashMap::new())],
+            shares: vec![(party_id, HashMap::new())],
         };
         let packet = Packet {
             msg: Message::DkgPrivateShares(private_share.clone()),
@@ -2554,7 +2581,7 @@ pub mod test {
         let dup_private_share = DkgPrivateShares {
             dkg_id: 0,
             signer_id: 0,
-            shares: vec![(1, HashMap::new())],
+            shares: vec![(party_id, HashMap::new())],
         };
         let packet = Packet {
             msg: Message::DkgPrivateShares(dup_private_share.clone()),
@@ -5482,5 +5509,121 @@ pub mod test {
             coordinators[0].compute_aggregate_nonce().unwrap(),
             signature.R
         );
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn shares_the_signers_ignore_are_refused_v1() {
+        shares_the_signers_ignore_are_refused::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn shares_the_signers_ignore_are_refused_v2() {
+        shares_the_signers_ignore_are_refused::<v2::Aggregator, v2::Signer>();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn proper_shares_after_refused_ones_are_accepted_v1() {
+        proper_shares_after_refused_ones_are_accepted::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn proper_shares_after_refused_ones_are_accepted_v2() {
+        proper_shares_after_refused_ones_are_accepted::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// Refused shares are not held against their sender: its proper message is still accepted
+    fn proper_shares_after_refused_ones_are_accepted<
+        Aggregator: AggregatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        use crate::state_machine::coordinator::test::{feedback_mutated_messages, REFUSED_SHARES};
+        for (name, _, tamper) in REFUSED_SHARES {
+            let (mut coordinators, mut signers) =
+                setup::<FireCoordinator<Aggregator>, SignerType>(5, 2);
+            coordinators.truncate(1);
+            let mut pending = vec![coordinators[0].start_dkg_round(None).unwrap()];
+            let mut results = vec![];
+            while !pending.is_empty() && results.is_empty() {
+                let (next, new_results) = feedback_mutated_messages(
+                    &mut coordinators,
+                    &mut signers,
+                    &pending,
+                    |signer, packets| {
+                        // signer 0 sends the changed message first, and then the proper one
+                        let mut all = vec![];
+                        for packet in packets {
+                            let mut changed = packet.clone();
+                            tamper(&mut changed.msg);
+                            if signer.signer_id == 0 && changed.msg != packet.msg {
+                                all.push(changed);
+                            }
+                            all.push(packet);
+                        }
+                        all
+                    },
+                );
+                pending = next;
+                results = new_results;
+            }
+            assert!(
+                matches!(results.as_slice(), [OperationResult::Dkg(_)]),
+                "{name}: {results:?}"
+            );
+            assert_eq!(coordinators[0].get_key().unwrap().signer_ids.len(), 5);
+        }
+    }
+
+    /// One signer that sends shares which the other signers ignore does not stop the round: it
+    /// goes on without that signer after the timeout, and the others get a key and sign
+    fn shares_the_signers_ignore_are_refused<
+        Aggregator: AggregatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        use crate::state_machine::coordinator::test::{drive_with_tamper, REFUSED_SHARES};
+        for (name, public, tamper) in REFUSED_SHARES {
+            let (mut coordinators, mut signers) =
+                setup::<FireCoordinator<Aggregator>, SignerType>(5, 2);
+            coordinators.truncate(1);
+            let threshold = coordinators[0].config.threshold;
+            coordinators[0].config.dkg_threshold = threshold;
+            for signer in signers.iter_mut() {
+                signer.dkg_threshold = threshold;
+            }
+
+            let start = coordinators[0].start_dkg_round(None).unwrap();
+            let results = drive_with_tamper(&mut coordinators, &mut signers, &[start], tamper);
+            assert!(results.is_empty(), "{name}: {results:?}");
+            // only that signer is waited for
+            let expected = if public {
+                State::DkgPublicGather
+            } else {
+                State::DkgPrivateGather
+            };
+            assert_eq!(coordinators[0].state, expected, "{name}");
+            assert_eq!(
+                coordinators[0].dkg_wait_signer_ids,
+                HashSet::from([0]),
+                "{name}"
+            );
+
+            let (next, result) = force_timeout(&mut coordinators);
+            assert!(result.is_none(), "{name}: {result:?}");
+            let results =
+                drive_with_tamper(&mut coordinators, &mut signers, &[next.unwrap()], tamper);
+            assert!(
+                matches!(results.as_slice(), [OperationResult::Dkg(_)]),
+                "{name}: {results:?}"
+            );
+            let key = coordinators[0].get_key().unwrap();
+            assert_eq!(key.signer_ids, HashSet::from([1, 2, 3, 4]), "{name}");
+            crate::state_machine::coordinator::test::run_sign(
+                &mut coordinators,
+                &mut signers,
+                b"without signer 0",
+                SignatureType::Frost,
+            );
+        }
     }
 }
