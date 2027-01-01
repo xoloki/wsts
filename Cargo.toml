@@ -20,7 +20,10 @@ exclude = [".github/", ".doc/", "CNAME", "coverage.sh", "rust-toolchain.toml"]
 default = ["with_p256k1_bindgen"]
 with_p256k1_bindgen = ["p256k1/with_bindgen"]
 with_v1 = []
-testing = ["dep:bitcoin", "dep:bitcoinconsensus", "dep:tracing-subscriber"]
+# Test helpers that applications and the benches can use.
+testing = ["dep:tracing-subscriber"]
+# The helpers that check signatures with libbitcoinconsensus, a C++ library.
+testing-btc = ["testing", "dep:bitcoin", "dep:bitcoinconsensus"]
 
 [dependencies]
 bitcoin = { version = "0.32", default-features = false, features = ["serde", "rand-std"], optional = true }

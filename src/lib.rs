@@ -5,7 +5,7 @@
 #![doc = include_str!("../USAGE.md")]
 
 /// test bitcoin/taproot integration using libbitcoin_consensus
-#[cfg(any(test, feature = "testing"))]
+#[cfg(any(test, feature = "testing-btc"))]
 pub mod btc;
 /// Types which are common to both v1 and v2
 #[allow(clippy::op_ref)]

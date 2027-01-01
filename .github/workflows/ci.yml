@@ -36,6 +36,9 @@ jobs:
         id: cargo_check
         run: |
           cargo check --locked
+          # Without the bitcoin libraries, which every other job that enables
+          # `testing` pulls in through --all-features or the dev-dependencies.
+          cargo check --locked --features testing
 
   test-all:
     name: test-all

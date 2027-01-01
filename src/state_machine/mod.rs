@@ -97,7 +97,13 @@ pub enum SignError {
     /// Nonce timeout
     #[error("Nonce timeout, valid responses from {0:?}, signers {1:?} are malicious")]
     NonceTimeout(Vec<u32>, Vec<u32>),
-    /// Insufficient signers
+    /// Too few keys are left to sign, because the signers listed are marked as malicious.
+    ///
+    /// The FIRE coordinator marks a signer that it was waiting for when a signing round timed out
+    /// waiting for signature shares.  The signer may only have been slow or offline.  It stays
+    /// marked, through later rounds and new keys, and its nonces are ignored, until the
+    /// application clears it from `malicious_signer_ids` in a saved state of the coordinator and
+    /// loads that.
     #[error("Insufficient signers, {0:?} are malicious")]
     InsufficientSigners(Vec<u32>),
     /// Signature aggregator error
