@@ -176,6 +176,9 @@ pub enum Error {
     #[error("integer conversion error")]
     /// An error during integer conversion operations
     TryFromInt(#[from] TryFromIntError),
+    #[error("Failed to sign a packet: {0}")]
+    /// A packet could not be signed with `Config::message_private_key`
+    PacketSigning(#[from] ecdsa::Error),
 }
 
 impl From<AggregatorError> for Error {
@@ -1325,7 +1328,7 @@ pub mod test {
 
         let new_signers = signers
             .iter()
-            .map(|s| Signer::<SignerType>::load(&s.save()))
+            .map(|s| Signer::<SignerType>::load(&s.save()).unwrap())
             .collect::<Vec<Signer<SignerType>>>();
 
         assert_eq!(signers, new_signers);
@@ -1364,7 +1367,7 @@ pub mod test {
 
         let new_signers = signers
             .iter()
-            .map(|s| Signer::<SignerType>::load(&s.save()))
+            .map(|s| Signer::<SignerType>::load(&s.save()).unwrap())
             .collect::<Vec<Signer<SignerType>>>();
 
         assert_eq!(signers, new_signers);
@@ -1402,7 +1405,7 @@ pub mod test {
 
         let new_signers = signers
             .iter()
-            .map(|s| Signer::<SignerType>::load(&s.save()))
+            .map(|s| Signer::<SignerType>::load(&s.save()).unwrap())
             .collect::<Vec<Signer<SignerType>>>();
 
         assert_eq!(signers, new_signers);
@@ -1452,7 +1455,7 @@ pub mod test {
 
         let new_signers = signers
             .iter()
-            .map(|s| Signer::<SignerType>::load(&s.save()))
+            .map(|s| Signer::<SignerType>::load(&s.save()).unwrap())
             .collect::<Vec<Signer<SignerType>>>();
 
         assert_eq!(signers, &new_signers);
@@ -1598,6 +1601,13 @@ pub mod test {
         verify_removed_coordinator_key_on_coordinator::<Coordinator, SignerType>();
         verify_changed_coordinator_key_on_signers::<Coordinator, SignerType>();
         verify_changed_coordinator_key_on_coordinator::<Coordinator, SignerType>();
+    }
+
+    /// A message key that can't sign is an error, not a panic
+    pub fn bad_message_private_key<Coordinator: CoordinatorTrait>() {
+        let config = Config::new(5, 10, 7, Scalar::from(0));
+        let result = Coordinator::new(config).start_dkg_round(None);
+        assert!(matches!(result, Err(Error::PacketSigning(_))), "{result:?}");
     }
 
     pub fn verify_removed_coordinator_key_on_signers<
@@ -1963,7 +1973,7 @@ pub mod test {
 
         let loaded_signers = signers
             .iter()
-            .map(|s| Signer::<SignerType>::load(&s.save()))
+            .map(|s| Signer::<SignerType>::load(&s.save()).unwrap())
             .collect::<Vec<Signer<SignerType>>>();
 
         assert_eq!(signers, loaded_signers);
@@ -3613,7 +3623,7 @@ pub mod test {
             assert_ne!(new_key.aggregate_public_key, key.aggregate_public_key);
             for signer in &signers {
                 assert_eq!(signer.key_dkg_id, Some(new_key.dkg_id));
-                assert_eq!(Signer::<SignerType>::load(&signer.save()), *signer);
+                assert_eq!(Signer::<SignerType>::load(&signer.save()).unwrap(), *signer);
             }
             for coordinator in &coordinators {
                 // compared as saved: the aggregator is rebuilt for each signature, not saved
@@ -3663,7 +3673,7 @@ pub mod test {
             }
             for signer in &signers {
                 assert_eq!(signer.held_key_dkg_ids(), [signer.dkg_id, key.dkg_id]);
-                assert_eq!(Signer::<SignerType>::load(&signer.save()), *signer);
+                assert_eq!(Signer::<SignerType>::load(&signer.save()).unwrap(), *signer);
             }
         }
 
@@ -3887,7 +3897,7 @@ pub mod test {
         {
             assert_eq!(signer.held_key_dkg_ids().len(), 2);
             // a signer restored in the middle of the round behaves the same
-            *signer = Signer::load(&signer.save());
+            *signer = Signer::load(&signer.save()).unwrap();
             for other in &others {
                 assert!(signer.process(other, &mut rng).unwrap().is_empty());
             }
@@ -4234,7 +4244,7 @@ pub mod test {
         let mut signer = signers[0].clone();
         assert_eq!(signer.last_sign_round, None);
         for ((sign_id, sign_iter_id), new) in steps {
-            signer = Signer::load(&signer.save());
+            signer = Signer::load(&signer.save()).unwrap();
             let before = signer.clone();
             let out = signer
                 .process(&request(key_dkg_id, sign_id, sign_iter_id), &mut rng)
@@ -4381,7 +4391,7 @@ pub mod test {
                 )
                 .unwrap();
                 signer.verify_packet_sigs = false;
-                signer.signer = SignerType::load(&old.signer.save());
+                signer.signer = SignerType::load(&old.signer.save()).unwrap();
                 signer
             })
             .collect();
@@ -4496,7 +4506,7 @@ pub mod test {
             assert_eq!(signer.last_sign_round, None);
             let previous = signer.previous_key.as_ref().unwrap();
             assert_eq!(sign_id(&previous.last_sign_round), Some(3));
-            assert_eq!(Signer::<SignerType>::load(&signer.save()), *signer);
+            assert_eq!(Signer::<SignerType>::load(&signer.save()).unwrap(), *signer);
         }
         // signing under the older key goes on from there
         coordinators.iter_mut().for_each(|c| c.reset());

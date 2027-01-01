@@ -242,11 +242,15 @@ pub fn tweaked_public_key(public_key: &Point, merkle_root: Option<[u8; 32]>) -> 
 
 /// Create a BIP341 compliant taproot tweak from a public key and a pre-calculated tweak
 ///
-/// We should never trigger the unwrap here, because Point::lift_x only returns an error
-/// when the x-coordinate is not on the secp256k1 curve, but we know that public_key.x()
-/// is on the curve because it is a Point.
+/// BIP341 tweaks the point with the same x coordinate and an even y.  That is `public_key` or its
+/// negation, so there is no need to lift the x coordinate, which fails for the point at infinity.
 pub fn tweaked_public_key_from_tweak(public_key: &Point, tweak: Scalar) -> Point {
-    Point::lift_x(&public_key.x()).unwrap() + tweak * G
+    let even = if public_key.has_even_y() {
+        *public_key
+    } else {
+        -*public_key
+    };
+    even + tweak * G
 }
 
 /// Create a taproot style merkle root from the serialized script data
@@ -296,6 +300,28 @@ mod test {
         assert_eq!(
             aggregate_nonce(b"msg", group_key, &party_ids, nonces),
             Ok(R)
+        );
+    }
+
+    /// The tweaked key is the one BIP341 defines by lifting the x coordinate
+    #[test]
+    fn tweaked_public_key_lifts_x() {
+        let mut rng = create_rng();
+        let tweak = Scalar::random(&mut rng);
+        let point = Point::from(Scalar::random(&mut rng));
+        assert_ne!(point.has_even_y(), (-point).has_even_y());
+        for point in [point, -point] {
+            assert_eq!(
+                tweaked_public_key_from_tweak(&point, tweak),
+                Point::lift_x(&point.x()).unwrap() + tweak * G
+            );
+        }
+
+        // The point at infinity has no x coordinate to lift
+        assert!(Point::lift_x(&Point::zero().x()).is_err());
+        assert_eq!(
+            tweaked_public_key_from_tweak(&Point::zero(), tweak),
+            tweak * G
         );
     }
 }

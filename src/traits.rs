@@ -8,7 +8,7 @@ use std::fmt;
 use crate::{
     common::{MerkleRoot, Nonce, PolyCommitment, PublicNonce, Signature, SignatureShare},
     curve::{point::Point, scalar::Scalar},
-    errors::{AggregatorError, DkgError, NonceError},
+    errors::{AggregatorError, DkgError, LoadError, NonceError, SigningError},
     taproot::SchnorrProof,
 };
 
@@ -56,6 +56,10 @@ pub struct SignerState {
 /// A trait which provides a common `Signer` interface for `v1` and `v2`
 pub trait Signer: Clone + Debug + PartialEq {
     /// Create a new `Signer`
+    ///
+    /// # Panics
+    ///
+    /// Panics if `threshold` is zero.
     fn new<RNG: RngCore + CryptoRng>(
         party_id: u32,
         key_ids: &[u32],
@@ -68,7 +72,9 @@ pub trait Signer: Clone + Debug + PartialEq {
     /// Load a signer from the previously saved `state`
     ///
     /// The loaded signer holds the nonces it had when the state was saved; see [`PartyState`].
-    fn load(state: &SignerState) -> Self;
+    ///
+    /// Returns an error if the state could not have been saved by a signer of this version.
+    fn load(state: &SignerState) -> Result<Self, LoadError>;
 
     /// Save the state required to reconstruct the party
     fn save(&self) -> SignerState;
@@ -142,7 +148,7 @@ pub trait Signer: Clone + Debug + PartialEq {
         signer_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> Result<Vec<SignatureShare>, NonceError>;
+    ) -> Result<Vec<SignatureShare>, SigningError>;
 
     /// Sign `msg` using all this signer's keys
     fn sign_schnorr(
@@ -151,7 +157,7 @@ pub trait Signer: Clone + Debug + PartialEq {
         signer_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> Result<Vec<SignatureShare>, NonceError>;
+    ) -> Result<Vec<SignatureShare>, SigningError>;
 
     /// Sign `msg` using all this signer's keys and a tweaked public key
     fn sign_taproot(
@@ -161,7 +167,7 @@ pub trait Signer: Clone + Debug + PartialEq {
         key_ids: &[u32],
         nonces: &[PublicNonce],
         merkle_root: Option<MerkleRoot>,
-    ) -> Result<Vec<SignatureShare>, NonceError>;
+    ) -> Result<Vec<SignatureShare>, SigningError>;
 }
 
 /// A trait which provides a common `Aggregator` interface for `v1` and `v2`
@@ -182,7 +188,8 @@ pub trait Aggregator: Clone + Debug + PartialEq {
     /// The coordinators use this to refuse a response with any other number of nonces.
     fn nonce_party_ids(signer_id: u32, key_ids: &[u32]) -> Vec<u32>;
 
-    /// Initialize an Aggregator with the passed polynomial commitments
+    /// Initialize an Aggregator with the passed polynomial commitments, each of which must have
+    /// as many coefficients as the threshold
     fn init(&mut self, poly_comms: &HashMap<u32, PolyCommitment>) -> Result<(), AggregatorError>;
 
     /// Check and aggregate the signature shares into a FROST `Signature`
@@ -225,7 +232,7 @@ pub mod test_helpers {
 
     use crate::{
         common::PolyCommitment,
-        errors::{AggregatorError, DkgError, NonceError},
+        errors::{AggregatorError, DkgError, NonceError, SigningError},
         traits::Scalar,
         util::create_rng,
     };
@@ -583,7 +590,7 @@ pub mod test_helpers {
                     signer.sign_taproot(msg, &signer_ids, &all_key_ids, bad, None),
                 ];
                 for result in results {
-                    assert_eq!(result.unwrap_err(), expected);
+                    assert_eq!(result.unwrap_err(), SigningError::Nonce(expected.clone()));
                 }
                 let result = signer.compute_intermediate(msg, &signer_ids, &all_key_ids, bad);
                 assert_eq!(result.unwrap_err(), expected);
@@ -596,5 +603,182 @@ pub mod test_helpers {
             let result = aggregator.sign_taproot(msg, bad, &shares, &all_key_ids, None);
             assert_eq!(result.unwrap_err(), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use hashbrown::HashMap;
+    use polynomial::Polynomial;
+
+    use super::{test_helpers::dkg, Aggregator as AggregatorTrait, Signer as SignerTrait};
+    #[cfg(feature = "with_v1")]
+    use crate::v1;
+    use crate::{
+        common::PublicNonce,
+        curve::scalar::Scalar,
+        errors::{AggregatorError, LoadError, SigningError},
+        util::create_rng,
+        v2,
+    };
+
+    const KEY_IDS: [&[u32]; 3] = [&[1, 2], &[3], &[4, 5]];
+
+    fn new_signers<Signer: SignerTrait>() -> Vec<Signer> {
+        let mut rng = create_rng();
+        (0u32..)
+            .zip(KEY_IDS)
+            .map(|(id, key_ids)| Signer::new(id, key_ids, 3, 5, 3, &mut rng))
+            .collect()
+    }
+
+    /// States that a signer can have saved are loaded, others are an error and not a panic
+    fn load<Signer: SignerTrait>() {
+        let mut signers = new_signers::<Signer>();
+        let before_dkg = signers[0].save();
+        assert!(Signer::load(&before_dkg).unwrap() == signers[0]);
+
+        dkg(&mut signers, &mut create_rng()).unwrap();
+        let state = signers[0].save();
+        assert!(Signer::load(&state).unwrap() == signers[0]);
+
+        let error = |change: fn(&mut super::SignerState)| {
+            let mut state = state.clone();
+            change(&mut state);
+            Signer::load(&state).unwrap_err()
+        };
+        assert_eq!(error(|s| s.threshold = 0), LoadError::ZeroThreshold);
+        for change in [
+            |s: &mut super::SignerState| {
+                s.parties[0].1.private_keys.pop();
+                // v2 has two keys here, so one is left
+            },
+            |s: &mut super::SignerState| s.parties[0].1.private_keys[0].0 = 9,
+        ] {
+            assert!(matches!(error(change), LoadError::PrivateKeys(_)));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn load_v1() {
+        load::<v1::Signer>();
+
+        let mut state = new_signers::<v1::Signer>()[0].save();
+        let extra = state.parties[1].1.private_keys[0];
+        state.parties[0].1.private_keys.push(extra);
+        assert_eq!(
+            <v1::Signer as SignerTrait>::load(&state).unwrap_err(),
+            LoadError::PrivateKeys(1)
+        );
+    }
+
+    #[test]
+    fn load_v2() {
+        load::<v2::Signer>();
+
+        let mut state = new_signers::<v2::Signer>()[0].save();
+        state.parties.push(state.parties[0].clone());
+        assert_eq!(
+            <v2::Signer as SignerTrait>::load(&state).unwrap_err(),
+            LoadError::PartyCount(2)
+        );
+        state.parties.clear();
+        assert_eq!(
+            <v2::Signer as SignerTrait>::load(&state).unwrap_err(),
+            LoadError::PartyCount(0)
+        );
+    }
+
+    /// A v2 signer has a private key for each key ID only after a DKG round
+    #[test]
+    fn signing_without_a_key_v2() {
+        let signer = &mut new_signers::<v2::Signer>()[0];
+        let mut rng = create_rng();
+        let nonces: Vec<PublicNonce> = signer.gen_nonces(&Scalar::random(&mut rng), &mut rng);
+        for result in [
+            SignerTrait::sign(signer, b"msg", &[0], &[1, 2], &nonces),
+            signer.sign_schnorr(b"msg", &[0], &[1, 2], &nonces),
+            signer.sign_taproot(b"msg", &[0], &[1, 2], &nonces, None),
+        ] {
+            assert_eq!(result.unwrap_err(), SigningError::MissingPrivateKey(1));
+        }
+    }
+
+    /// A state with an empty polynomial still loads, because its key can sign, but has no
+    /// commitment to give
+    fn empty_polynomial<Signer: SignerTrait>() {
+        let mut state = new_signers::<Signer>()[1].save();
+        state.parties[0].1.polynomial = Some(Polynomial::new(vec![]));
+        let signer = Signer::load(&state).unwrap();
+        assert!(signer
+            .get_poly_commitments(&[], &mut create_rng())
+            .is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn empty_polynomial_v1() {
+        empty_polynomial::<v1::Signer>();
+    }
+
+    #[test]
+    fn empty_polynomial_v2() {
+        empty_polynomial::<v2::Signer>();
+    }
+
+    /// An aggregator without a key returns an error, and `init` refuses commitments of the wrong
+    /// length
+    fn aggregator_without_a_key<Aggregator: AggregatorTrait, Signer: SignerTrait>() {
+        let mut aggregator = Aggregator::new(5, 3);
+        for result in [
+            aggregator.sign(b"msg", &[], &[], &[]).map(|_| ()),
+            aggregator.sign_schnorr(b"msg", &[], &[], &[]).map(|_| ()),
+            aggregator
+                .sign_taproot(b"msg", &[], &[], &[], None)
+                .map(|_| ()),
+        ] {
+            assert_eq!(result, Err(AggregatorError::MissingGroupKey));
+        }
+
+        let mut rng = create_rng();
+        let comms: HashMap<u32, _> = new_signers::<Signer>()
+            .iter()
+            .flat_map(|s| s.get_poly_commitments(&[], &mut rng))
+            .map(|comm| (comm.id.id.get_u32(), comm))
+            .collect();
+        for longer in [false, true] {
+            let mut comms = comms.clone();
+            let comm = comms.get_mut(&1).unwrap();
+            if longer {
+                comm.poly.push(comm.poly[0]);
+            } else {
+                comm.poly.pop();
+            }
+            assert_eq!(
+                aggregator.init(&comms),
+                Err(AggregatorError::BadPolyCommitments(vec![Scalar::from(1)]))
+            );
+        }
+        aggregator.init(&comms).unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn aggregator_without_a_key_v1() {
+        aggregator_without_a_key::<v1::Aggregator, v1::Signer>();
+        assert_eq!(
+            v1::Aggregator::new(5, 3).check_signature_shares(b"msg", &[], &[], None),
+            AggregatorError::MissingGroupKey
+        );
+    }
+
+    #[test]
+    fn aggregator_without_a_key_v2() {
+        aggregator_without_a_key::<v2::Aggregator, v2::Signer>();
+        assert_eq!(
+            v2::Aggregator::new(5, 3).check_signature_shares(b"msg", &[], &[], &[], None),
+            AggregatorError::MissingGroupKey
+        );
     }
 }

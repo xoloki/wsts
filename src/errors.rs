@@ -35,6 +35,21 @@ impl From<TryFromIntError> for DkgError {
     }
 }
 
+#[derive(Error, Debug, Clone, PartialEq)]
+/// Errors in the saved state of a signer, found when loading it
+pub enum LoadError {
+    #[error("the threshold is zero")]
+    /// The threshold is zero
+    ZeroThreshold,
+    #[error("expected 1 party, got {0}")]
+    /// A `v2` signer is one party, and the state has another number of them
+    PartyCount(usize),
+    #[error("the private keys of party {0} are not the ones for its key IDs")]
+    /// A `v1` party must have exactly one private key, for its own key ID.  A `v2` party must have
+    /// one for each of its key IDs, or none at all before its first DKG round.
+    PrivateKeys(u32),
+}
+
 #[derive(Error, Debug, Clone, Serialize, Deserialize, PartialEq)]
 /// Errors which can happen when combining the nonces of a signing round
 pub enum NonceError {
@@ -44,6 +59,17 @@ pub enum NonceError {
     #[error("point error {0:?}")]
     /// An error during point operations
     Point(#[from] PointError),
+}
+
+#[derive(Error, Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// Errors which can happen when a signer makes its signature shares
+pub enum SigningError {
+    #[error("nonce error: {0}")]
+    /// The nonces of the signing round could not be combined
+    Nonce(#[from] NonceError),
+    #[error("no private key for key ID {0}")]
+    /// The signer has no private key for one of its key IDs, as before its first DKG round
+    MissingPrivateKey(u32),
 }
 
 #[derive(Error, Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -67,6 +93,9 @@ pub enum AggregatorError {
     #[error("point error {0:?}")]
     /// An error during point operations
     Point(#[from] PointError),
+    #[error("the aggregator has no group key")]
+    /// The aggregator was used before it was initialized with polynomial commitments
+    MissingGroupKey,
     #[error("integer conversion error")]
     /// An error during integer conversion operations
     TryFromInt,

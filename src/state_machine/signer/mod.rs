@@ -17,7 +17,7 @@ use crate::{
         point::{Error as PointError, Point, G},
         scalar::Scalar,
     },
-    errors::{DkgError, EncryptionError, NonceError},
+    errors::{DkgError, EncryptionError, LoadError, SigningError},
     net::{
         dkg_private_shares_digest, dkg_public_shares_digest, BadPrivateShare, DkgBegin, DkgEnd,
         DkgEndBegin, DkgFailure, DkgPrivateBegin, DkgPrivateShares, DkgPrivateSharesDone,
@@ -96,9 +96,9 @@ pub enum Error {
     /// A nonce response was invalid
     #[error("InvalidNonceResponse")]
     InvalidNonceResponse,
-    /// The nonces of a signing round could not be combined
-    #[error("Nonce error: {0}")]
-    Nonce(#[from] NonceError),
+    /// The signature shares of a signing round could not be made
+    #[error("Signing error: {0}")]
+    Signing(#[from] SigningError),
     /// A signature share was invalid
     #[error("InvalidSignatureShare")]
     InvalidSignatureShare,
@@ -127,6 +127,9 @@ pub enum Error {
     /// `Signer::signer` holds a key and `Signer::key_dkg_id` is `None`, so a DKG round would
     /// destroy that key.  Set `key_dkg_id` to the id of the DKG round that made it.
     MissingKeyDkgId,
+    #[error("bad signer in the saved state: {0}")]
+    /// The saved state holds a signer that can't be loaded
+    Load(#[from] LoadError),
 }
 
 /// The saved state required to reconstruct a signer
@@ -454,14 +457,23 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
     ///
     /// The loaded signer holds the nonce it had when the state was saved.  See [`SavedState`] for
     /// when loading a state reuses a nonce, and how to avoid it.
-    pub fn load(state: &SavedState) -> Self {
-        Self {
+    pub fn load(state: &SavedState) -> Result<Self, Error> {
+        let previous_key = match &state.previous_key {
+            Some(key) => Some(PreviousKey {
+                dkg_id: key.dkg_id,
+                signer: SignerType::load(&key.signer)?,
+                last_sign_round: key.last_sign_round,
+            }),
+            None => None,
+        };
+
+        Ok(Self {
             dkg_id: state.dkg_id,
             threshold: state.threshold,
             dkg_threshold: state.dkg_threshold,
             total_signers: state.total_signers,
             total_keys: state.total_keys,
-            signer: SignerType::load(&state.signer),
+            signer: SignerType::load(&state.signer)?,
             signer_id: state.signer_id,
             state: state.state.clone(),
             commitments: state.commitments.clone(),
@@ -483,13 +495,9 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             kex_public_keys: state.kex_public_keys.clone(),
             key_dkg_id: state.key_dkg_id,
             last_sign_round: state.last_sign_round,
-            previous_key: state.previous_key.as_ref().map(|key| PreviousKey {
-                dkg_id: key.dkg_id,
-                signer: SignerType::load(&key.signer),
-                last_sign_round: key.last_sign_round,
-            }),
+            previous_key,
             nonce_round: state.nonce_round,
-        }
+        })
     }
 
     /// Save the state required to reconstruct the signer
@@ -752,7 +760,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         let mut missing_public_shares = HashSet::new();
         let mut missing_private_shares = HashSet::new();
         let mut bad_public_shares = HashSet::new();
-        let threshold: usize = self.threshold.try_into().unwrap();
+        let threshold: usize = self.threshold.try_into()?;
 
         let Some(dkg_end_begin) = &self.dkg_end_begin_msg else {
             // no cached DkgEndBegin message
@@ -968,7 +976,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             self.commitments.len(),
         );
         self.state == State::DkgPublicGather
-            && self.commitments.len() == usize::try_from(self.signer.get_num_parties()).unwrap()
+            && u32::try_from(self.commitments.len()) == Ok(self.signer.get_num_parties())
     }
 
     /// do we have all DkgPublicShares and DkgPrivateShares?
@@ -1922,6 +1930,50 @@ pub mod test {
         signing_uses_up_the_nonces::<v2::Aggregator, v2::Signer>();
     }
 
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn load_bad_signer_v1() {
+        load_bad_signer::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn load_bad_signer_v2() {
+        load_bad_signer::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// A signer that can't be loaded is an error, for the current key and for the previous one
+    fn load_bad_signer<Aggregator: crate::traits::Aggregator, SignerType: SignerTrait>() {
+        use crate::errors::LoadError;
+        use crate::state_machine::coordinator::{
+            frost::Coordinator as FrostCoordinator, test::run_dkg,
+        };
+
+        let (_, mut signers) = run_dkg::<FrostCoordinator<Aggregator>, SignerType>(3, 2);
+        signers[0].previous_key = Some(super::PreviousKey {
+            dkg_id: 0,
+            signer: signers[0].signer.clone(),
+            last_sign_round: None,
+        });
+        let good = signers[0].save();
+        assert!(Signer::<SignerType>::load(&good).unwrap() == signers[0]);
+
+        let mut bad = good.signer.clone();
+        bad.parties[0].1.private_keys[0].0 = 99;
+
+        let mut state = good.clone();
+        state.signer = bad.clone();
+        assert!(matches!(
+            Signer::<SignerType>::load(&state),
+            Err(Error::Load(LoadError::PrivateKeys(_)))
+        ));
+        let mut state = good;
+        state.previous_key.as_mut().unwrap().signer = bad;
+        assert!(matches!(
+            Signer::<SignerType>::load(&state),
+            Err(Error::Load(LoadError::PrivateKeys(_)))
+        ));
+    }
+
     /// A signature share replaces the nonces it used and forgets the round they were sent for.
     /// The signer is `Idle` by then as well, but a nonce must never go into two shares, so each of
     /// the three is checked here.
@@ -2037,7 +2089,7 @@ pub mod test {
             .clone();
 
         // Loaded as saved, the signer answers this request, so it signs with the saved nonce
-        let mut as_saved = Signer::<SignerType>::load(&saved);
+        let mut as_saved = Signer::<SignerType>::load(&saved).unwrap();
         let replies = as_saved
             .process_inbound_messages(std::slice::from_ref(&share_request), &mut rng)
             .unwrap();
@@ -2048,7 +2100,7 @@ pub mod test {
 
         // Set back to Idle before loading, it ignores the same request
         saved.state = SignerState::Idle;
-        let mut set_to_idle = Signer::<SignerType>::load(&saved);
+        let mut set_to_idle = Signer::<SignerType>::load(&saved).unwrap();
         let replies = set_to_idle
             .process_inbound_messages(std::slice::from_ref(&share_request), &mut rng)
             .unwrap();
