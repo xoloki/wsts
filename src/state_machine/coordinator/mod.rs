@@ -6,7 +6,7 @@ use crate::{
         point::{Error as PointError, Point},
         scalar::Scalar,
     },
-    errors::AggregatorError,
+    errors::{AggregatorError, NonceError},
     net::{DkgEnd, DkgPrivateShares, DkgPublicShares, NonceResponse, Packet, SignatureType},
     state_machine::{DkgFailure, OperationResult, PublicKeys, StateMachine},
     taproot::SchnorrProof,
@@ -176,6 +176,12 @@ pub enum Error {
 impl From<AggregatorError> for Error {
     fn from(err: AggregatorError) -> Self {
         Error::Aggregator(err)
+    }
+}
+
+impl From<NonceError> for Error {
+    fn from(err: NonceError) -> Self {
+        Error::Aggregator(err.into())
     }
 }
 
@@ -3253,16 +3259,36 @@ pub mod test {
             }
         }
 
-        // A dropped nonce keeps the key IDs equal to the configuration, so only the crash-site
-        // guard stops it.  Reaching the end of this loop is the assertion.
-        let mut dropped = request.clone();
-        let Message::SignatureShareRequest(ref mut msg) = dropped.msg else {
-            unreachable!();
-        };
-        msg.nonce_responses[1].nonces.pop();
-        for signer in &signers {
-            let mut signer = signer.clone();
-            let _ = signer.process(&dropped, &mut rng);
+        // These keep the key IDs equal to the configuration, so only the count of nonces is wrong.
+        // Moving one leaves even their total right.
+        let nonce_tampers: [(&str, Tamper); 3] = [
+            ("a nonce dropped", |nrs| {
+                nrs[1].nonces.pop();
+            }),
+            ("a nonce repeated", |nrs| {
+                let repeated = nrs[1].nonces[0].clone();
+                nrs[1].nonces.push(repeated);
+            }),
+            ("a nonce moved to another signer", |nrs| {
+                let moved = nrs[1].nonces.pop().unwrap();
+                nrs[2].nonces.insert(0, moved);
+            }),
+        ];
+        for (name, tamper) in nonce_tampers {
+            let mut bad = request.clone();
+            let Message::SignatureShareRequest(ref mut msg) = bad.msg else {
+                unreachable!();
+            };
+            tamper(&mut msg.nonce_responses);
+            for signer in &signers {
+                let mut signer = signer.clone();
+                let result = signer.process(&bad, &mut rng);
+                assert!(
+                    matches!(result, Err(SignerError::InvalidNonceResponse)),
+                    "signer {} accepted a {signature_type:?} request with {name}: {result:?}",
+                    signer.signer_id
+                );
+            }
         }
 
         // Part 2: a malicious signer repeats one of its own key IDs.
@@ -4004,6 +4030,60 @@ pub mod test {
             new(key.aggregate_public_key, polys.clone(), unknown),
             Err(Error::UnknownSigner(_))
         ));
+    }
+
+    /// A signer that sends too few or too many nonces is left out when the nonces are gathered,
+    /// and the others sign without it
+    pub fn wrong_nonce_count_excludes_the_signer<
+        Coordinator: CoordinatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        type Tamper = fn(&mut Vec<crate::common::PublicNonce>);
+        let tampers: [(&str, Tamper); 3] = [
+            ("no nonces", |nonces| nonces.clear()),
+            ("one too few", |nonces| {
+                nonces.pop();
+            }),
+            ("one too many", |nonces| nonces.push(nonces[0].clone())),
+        ];
+        for (name, tamper) in tampers {
+            // four of the five signers are enough
+            let (mut coordinators, mut signers) = run_dkg::<Coordinator, SignerType>(5, 2);
+            let coordinator = &mut coordinators[0];
+            let start = coordinator
+                .start_signing_round(MSG, SignatureType::Frost, None)
+                .unwrap();
+            let mut share_requests = vec![];
+            for mut response in ask_signers(&mut signers, &start) {
+                let Message::NonceResponse(nonce_response) = &mut response.msg else {
+                    panic!("expected NonceResponse, got {:?}", response.msg);
+                };
+                let is_bad = nonce_response.signer_id == 0;
+                let before = coordinator.save();
+                if is_bad {
+                    tamper(&mut nonce_response.nonces);
+                }
+                share_requests.extend(coordinator.process(&response).unwrap().0);
+                assert_eq!(coordinator.save() == before, is_bad, "{name}");
+            }
+            let [Packet {
+                msg: Message::SignatureShareRequest(request),
+                ..
+            }] = share_requests.as_slice()
+            else {
+                panic!("{name}: expected one SignatureShareRequest, got {share_requests:?}");
+            };
+            assert!(request.nonce_responses.iter().all(|nr| nr.signer_id != 0));
+
+            let mut results = vec![];
+            for share in ask_signers(&mut signers, &share_requests[0]) {
+                results.extend(coordinator.process(&share).unwrap().1);
+            }
+            assert!(
+                matches!(results.as_slice(), [OperationResult::Sign(_)]),
+                "{name}: {results:?}"
+            );
+        }
     }
 
     /// Send `request` to every signer and return their replies

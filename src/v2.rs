@@ -15,7 +15,7 @@ use crate::{
         point::{Point, G},
         scalar::Scalar,
     },
-    errors::{AggregatorError, DkgError},
+    errors::{AggregatorError, DkgError, NonceError},
     schnorr::ID,
     taproot::SchnorrProof,
     traits,
@@ -231,7 +231,7 @@ impl Party {
         party_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> SignatureShare {
+    ) -> Result<SignatureShare, NonceError> {
         self.sign_with_tweak(msg, party_ids, key_ids, nonces, None)
     }
 
@@ -247,7 +247,7 @@ impl Party {
         key_ids: &[u32],
         nonces: &[PublicNonce],
         tweak: Option<Scalar>,
-    ) -> SignatureShare {
+    ) -> Result<SignatureShare, NonceError> {
         // When using BIP-340 32-byte public keys, we have to invert the private key if the
         // public key is odd.  But if we're also using BIP-341 tweaked keys, we have to do
         // the same thing if the tweaked public key is odd.  In that case, only invert the
@@ -270,13 +270,9 @@ impl Party {
         } else {
             self.group_key
         };
-        let (_, R) = compute::intermediate(msg, self.group_key, party_ids, nonces);
+        let (_, R) = compute::intermediate(msg, self.group_key, party_ids, nonces)?;
         let c = compute::challenge(&tweaked_public_key, &R, msg);
-        let commitment_list: Vec<(Scalar, PublicNonce)> = party_ids
-            .iter()
-            .zip(nonces)
-            .map(|(id, nonce)| (Scalar::from(*id), nonce.clone()))
-            .collect();
+        let commitment_list = compute::commitment_list(party_ids, nonces)?;
         let mut r = &self.nonce.d
             + &self.nonce.e * compute::binding(&self.id(), self.group_key, &commitment_list, msg);
         if tweak.is_some() && !R.has_even_y() {
@@ -291,11 +287,11 @@ impl Party {
 
         let z = r + cx;
 
-        SignatureShare {
+        Ok(SignatureShare {
             id: self.party_id,
             z_i: z,
             key_ids: self.key_ids.clone(),
-        }
+        })
     }
 }
 
@@ -324,12 +320,8 @@ impl Aggregator {
         _key_ids: &[u32],
         tweak: Option<Scalar>,
     ) -> Result<(Point, Signature), AggregatorError> {
-        if nonces.len() != sig_shares.len() {
-            return Err(AggregatorError::BadNonceLen(nonces.len(), sig_shares.len()));
-        }
-
         let party_ids: Vec<u32> = sig_shares.iter().map(|ss| ss.id).collect();
-        let (_Rs, R) = compute::intermediate(msg, self.poly[0], &party_ids, nonces);
+        let (_Rs, R) = compute::intermediate(msg, self.poly[0], &party_ids, nonces)?;
         let mut z = Scalar::zero();
         let mut cx_sign = Scalar::one();
         let aggregate_public_key = self.poly[0];
@@ -375,12 +367,11 @@ impl Aggregator {
         key_ids: &[u32],
         tweak: Option<Scalar>,
     ) -> AggregatorError {
-        if nonces.len() != sig_shares.len() {
-            return AggregatorError::BadNonceLen(nonces.len(), sig_shares.len());
-        }
-
         let party_ids: Vec<u32> = sig_shares.iter().map(|ss| ss.id).collect();
-        let (Rs, R) = compute::intermediate(msg, self.poly[0], &party_ids, nonces);
+        let (Rs, R) = match compute::intermediate(msg, self.poly[0], &party_ids, nonces) {
+            Ok(intermediate) => intermediate,
+            Err(e) => return e.into(),
+        };
         let mut bad_party_keys = Vec::new();
         let mut bad_party_sigs = Vec::new();
         let aggregate_public_key = self.poly[0];
@@ -456,6 +447,10 @@ impl traits::Aggregator for Aggregator {
         signer_key_ids: &HashMap<u32, HashSet<u32>>,
     ) -> bool {
         <Signer as traits::Signer>::validate_party_id(signer_id, party_id, signer_key_ids)
+    }
+
+    fn nonce_party_ids(signer_id: u32, key_ids: &[u32]) -> Vec<u32> {
+        <Signer as traits::Signer>::nonce_party_ids(signer_id, key_ids)
     }
 
     /// Initialize the Aggregator polynomial
@@ -669,8 +664,12 @@ impl traits::Signer for Party {
         signer_ids: &[u32],
         _key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> (Vec<Point>, Point) {
+    ) -> Result<(Vec<Point>, Point), NonceError> {
         compute::intermediate(msg, self.group_key, signer_ids, nonces)
+    }
+
+    fn nonce_party_ids(signer_id: u32, _key_ids: &[u32]) -> Vec<u32> {
+        vec![signer_id]
     }
 
     fn validate_party_id(
@@ -687,8 +686,8 @@ impl traits::Signer for Party {
         signer_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> Vec<SignatureShare> {
-        vec![self.sign(msg, signer_ids, key_ids, nonces)]
+    ) -> Result<Vec<SignatureShare>, NonceError> {
+        Ok(vec![self.sign(msg, signer_ids, key_ids, nonces)?])
     }
 
     fn sign_schnorr(
@@ -697,8 +696,11 @@ impl traits::Signer for Party {
         signer_ids: &[u32],
         key_ids: &[u32],
         nonces: &[PublicNonce],
-    ) -> Vec<SignatureShare> {
-        vec![self.sign_with_tweak(msg, signer_ids, key_ids, nonces, Some(Scalar::from(0)))]
+    ) -> Result<Vec<SignatureShare>, NonceError> {
+        let tweak = Some(Scalar::from(0));
+        Ok(vec![self.sign_with_tweak(
+            msg, signer_ids, key_ids, nonces, tweak,
+        )?])
     }
 
     fn sign_taproot(
@@ -708,9 +710,15 @@ impl traits::Signer for Party {
         key_ids: &[u32],
         nonces: &[PublicNonce],
         merkle_root: Option<[u8; 32]>,
-    ) -> Vec<SignatureShare> {
+    ) -> Result<Vec<SignatureShare>, NonceError> {
         let tweak = compute::tweak(&self.group_key, merkle_root);
-        vec![self.sign_with_tweak(msg, signer_ids, key_ids, nonces, Some(tweak))]
+        Ok(vec![self.sign_with_tweak(
+            msg,
+            signer_ids,
+            key_ids,
+            nonces,
+            Some(tweak),
+        )?])
     }
 }
 
@@ -790,7 +798,7 @@ pub mod test_helpers {
             .collect();
         let shares = signers
             .iter()
-            .map(|s| s.sign(msg, &party_ids, &key_ids, &nonces))
+            .map(|s| s.sign(msg, &party_ids, &key_ids, &nonces).unwrap())
             .collect();
 
         (nonces, shares, key_ids)
@@ -960,5 +968,11 @@ mod tests {
     /// A commitment whose proof was made by another party must be rejected during DKG
     fn compute_secrets_copied_commitment() {
         crate::traits::test_helpers::run_compute_secrets_copied_commitment::<v2::Signer>()
+    }
+
+    #[test]
+    /// A number of nonces other than one for each party must be refused, not cut short
+    fn sign_with_wrong_nonce_count() {
+        crate::traits::test_helpers::run_sign_with_wrong_nonce_count::<v2::Signer, v2::Aggregator>()
     }
 }
