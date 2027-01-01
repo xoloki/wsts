@@ -358,7 +358,8 @@ pub mod test_helpers {
 /// Test module for common functionality
 pub mod test {
     use super::*;
-    use crate::{compute, util::create_rng, vss::VSS};
+    use crate::{compute, vss::VSS};
+    use rand_core::OsRng;
 
     use rand::prelude::*;
     use rand_chacha::ChaCha8Rng;
@@ -366,7 +367,7 @@ pub mod test {
     #[test]
     #[allow(non_snake_case)]
     fn tuple_proof() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let a = Scalar::random(&mut rng);
         let b = Scalar::random(&mut rng);
         let c = Scalar::random(&mut rng);
@@ -436,7 +437,7 @@ pub mod test {
 
     #[test]
     fn can_check_public_shares() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let threshold = 10;
         let signer_id = 1u32;
         let ctx = [0u8; 32];

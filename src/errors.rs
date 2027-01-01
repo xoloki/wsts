@@ -8,6 +8,7 @@ use crate::curve::{point::Error as PointError, scalar::Scalar};
 
 #[derive(Error, Debug, Clone, Serialize, Deserialize, PartialEq)]
 /// Errors which can happen during distributed key generation
+#[non_exhaustive]
 pub enum DkgError {
     #[error("missing public shares from {0:?}")]
     /// The public shares which were missing
@@ -37,6 +38,7 @@ impl From<TryFromIntError> for DkgError {
 
 #[derive(Error, Debug, Clone, PartialEq)]
 /// Errors in the saved state of a signer, found when loading it
+#[non_exhaustive]
 pub enum LoadError {
     #[error("the threshold is zero")]
     /// The threshold is zero
@@ -52,6 +54,7 @@ pub enum LoadError {
 
 #[derive(Error, Debug, Clone, Serialize, Deserialize, PartialEq)]
 /// Errors which can happen when combining the nonces of a signing round
+#[non_exhaustive]
 pub enum NonceError {
     #[error("bad number of nonces (expected {0}, one for each party, got {1})")]
     /// There was not exactly one nonce for each party
@@ -63,6 +66,7 @@ pub enum NonceError {
 
 #[derive(Error, Debug, Clone, Serialize, Deserialize, PartialEq)]
 /// Errors which can happen when a signer makes its signature shares
+#[non_exhaustive]
 pub enum SigningError {
     #[error("nonce error: {0}")]
     /// The nonces of the signing round could not be combined
@@ -74,6 +78,7 @@ pub enum SigningError {
 
 #[derive(Error, Debug, Clone, Serialize, Deserialize, PartialEq)]
 /// Errors which can happen during signature aggregation
+#[non_exhaustive]
 pub enum AggregatorError {
     #[error("bad poly commitments {0:?}")]
     /// The polynomial commitments which failed verification or were the wrong size
@@ -118,6 +123,7 @@ impl From<TryFromIntError> for AggregatorError {
 
 #[derive(Error, Debug, Clone, PartialEq)]
 /// Errors which can happen during encryption
+#[non_exhaustive]
 pub enum EncryptionError {
     #[error("AES nonce was missing from the buffer")]
     /// AES nonce was missing from the buffer

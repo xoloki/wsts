@@ -15,7 +15,7 @@ use crate::{
         point::{Point, G},
         scalar::Scalar,
     },
-    errors::{AggregatorError, DkgError, LoadError, NonceError, SigningError},
+    errors::{AggregatorError, DkgError, LoadError, SigningError},
     schnorr::ID,
     taproot::SchnorrProof,
     traits,
@@ -764,16 +764,6 @@ impl traits::Signer for Signer {
             .collect()
     }
 
-    fn compute_intermediate(
-        &self,
-        msg: &[u8],
-        _signer_ids: &[u32],
-        key_ids: &[u32],
-        nonces: &[PublicNonce],
-    ) -> Result<(Vec<Point>, Point), NonceError> {
-        compute::intermediate(msg, self.group_key, key_ids, nonces)
-    }
-
     fn nonce_party_ids(_signer_id: u32, key_ids: &[u32]) -> Vec<u32> {
         key_ids.to_vec()
     }
@@ -919,15 +909,15 @@ mod tests {
         run_compute_secrets_extra_private_shares, run_compute_secrets_missing_private_shares,
     };
     use crate::traits::{Aggregator, Signer};
-    use crate::util::create_rng;
     use crate::v1;
+    use rand_core::OsRng;
 
     use hashbrown::{HashMap, HashSet};
     use num_traits::Zero;
 
     #[test]
     fn signer_new() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let id = 1;
         let key_ids = [1, 2, 3];
         let n: u32 = 10;
@@ -940,7 +930,7 @@ mod tests {
 
     #[test]
     fn signer_gen_nonces() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let secret_key = Scalar::random(&mut rng);
         let id = 1;
         let key_ids = [1, 2, 3];
@@ -966,7 +956,7 @@ mod tests {
 
     #[test]
     fn signer_save_load() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let id = 1;
         let key_ids = [1, 2, 3];
         let n: u32 = 10;
@@ -983,7 +973,7 @@ mod tests {
     #[test]
     fn clear_polys() {
         let ctx = 0u64.to_be_bytes();
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let id = 1;
         let key_ids = [1, 2, 3];
         let n: u32 = 10;
@@ -1012,7 +1002,7 @@ mod tests {
     #[allow(non_snake_case)]
     #[test]
     fn aggregator_sign() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let msg = "It was many and many a year ago".as_bytes();
         let N: u32 = 10;
         let T: u32 = 7;

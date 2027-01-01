@@ -44,7 +44,7 @@ You can use the following RNG implementations:
 ### Example Usage
 
 ```rust
-use wsts::util::create_rng;
+use rand_core::OsRng;
 use wsts::v2::Party;
 
 // Protocol parameters
@@ -57,7 +57,7 @@ let party_id: u32 = 0;
 let key_ids = [0, 1];
 
 // Initialize your RNG
-let mut rng = create_rng();
+let mut rng = OsRng;
 
 // Create a party
 let party = Party::new(party_id, &key_ids, num_parties, num_keys, threshold, &mut rng);
@@ -69,4 +69,4 @@ The `v1` module is behind the `with_v1` feature and is not built by default; `us
 
 `WSTS` derives signing nonces with the hedged construction from [RFC 9591 section 4.1](https://datatracker.ietf.org/doc/rfc9591): each nonce is the hash of fresh RNG output together with the signer's secret key. The secret key is mixed in so that a poor RNG does not immediately yield a predictable nonce, but the nonce is still a function of the bytes your RNG produces.
 
-So never reuse or replay RNG state across signing rounds. Two rounds that draw the same bytes produce the same nonce, and two Schnorr signatures sharing a nonce reveal the signing key. This is why `create_rng` returns `OsRng` and why the example above seeds from entropy: neither is reproducible, deliberately. If you want a reproducible run, keep it to tests.
+So never reuse or replay RNG state across signing rounds. Two rounds that draw the same bytes produce the same nonce, and two Schnorr signatures sharing a nonce reveal the signing key. This is why the example uses `OsRng`, and why the ChaCha one above it seeds from entropy: neither is reproducible, deliberately. If you want a reproducible run, keep it to tests.

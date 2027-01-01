@@ -1345,9 +1345,11 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                     sign_id = %nonce_response.sign_id,
                     sign_iter_id = %nonce_response.sign_iter_id,
                     signer_id = %nonce_response.signer_id,
-                    "Received malicious NonceResponse"
+                    "Ignoring NonceResponse from a signer marked as malicious"
                 );
-                //return Err(Error::MaliciousSigner(nonce_response.signer_id));
+                // Ignored, not an error.  This signer was marked when a signing round timed out
+                // waiting for its signature share, and it stays out of every round after that.
+                // The round goes on with the other signers.
                 return Ok(());
             }
 
@@ -2140,7 +2142,7 @@ pub mod test {
         // coordinators refuse such a message at receipt, so it is put there by hand.  No key is
         // made from it, and the held one stays.
         let held = coordinator.get_key().cloned();
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let (signer_id, party_id) = {
             let (signer_id, shares) = coordinator.dkg_public_shares.iter().next().unwrap();
             (*signer_id, shares.comms[0].0)
@@ -2247,10 +2249,10 @@ pub mod test {
             DkgError, OperationResult, SignError,
         },
         traits::{Aggregator as AggregatorTrait, Signer as SignerTrait},
-        util::create_rng,
         v2,
     };
     use hashbrown::HashMap;
+    use rand_core::OsRng;
     use std::{slice::from_ref, time::Duration};
 
     /// A second DKG that leaves out a signer who finished the first one: the key must be computed
@@ -2432,7 +2434,7 @@ pub mod test {
     /// test basic insertion and detection of duplicates for DkgPublicShares
     fn dkg_public_share<Aggregator: AggregatorTrait, Signer: SignerTrait>() {
         let ctx = 0u64.to_be_bytes();
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let (coordinators, _) = setup::<FireCoordinator<Aggregator>, Signer>(2, 1);
         let mut coordinator: FireCoordinator<Aggregator> = coordinators[0].clone();
         // The commitments below are for party 0.  In v1 a party is a key, so signer 0 must own it.
@@ -2602,7 +2604,7 @@ pub mod test {
 
     /// test basic insertion and detection of duplicates for NonceResponse
     fn nonce_response<Aggregator: AggregatorTrait, Signer: SignerTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let (coordinators, _) = setup::<FireCoordinator<Aggregator>, Signer>(2, 1);
         let mut coordinator: FireCoordinator<Aggregator> = coordinators[0].clone();
         let signature_type = SignatureType::Frost;
@@ -2679,7 +2681,7 @@ pub mod test {
 
     /// test basic insertion and detection of duplicates for SignatureShareResponse
     fn sig_share<Aggregator: AggregatorTrait, Signer: SignerTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let (coordinators, _) = setup::<FireCoordinator<Aggregator>, Signer>(2, 1);
         let mut coordinator = coordinators[0].clone();
         let signature_type = SignatureType::Frost;
@@ -2780,7 +2782,7 @@ pub mod test {
     }
 
     fn start_public_shares<Aggregator: AggregatorTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let config = Config::new(10, 40, 28, Scalar::random(&mut rng));
         let mut coordinator = FireCoordinator::<Aggregator>::new(config);
 
@@ -2805,7 +2807,7 @@ pub mod test {
     }
 
     fn start_private_shares<Aggregator: AggregatorTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let config = Config::new(10, 40, 28, Scalar::random(&mut rng));
         let mut coordinator = FireCoordinator::<Aggregator>::new(config);
 
@@ -4495,7 +4497,7 @@ pub mod test {
     }
 
     fn one_signer_bad_threshold<Aggregator: AggregatorTrait, SignerType: SignerTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let (mut coordinators, mut signers) =
             setup::<FireCoordinator<Aggregator>, SignerType>(10, 1);
 
@@ -4890,7 +4892,7 @@ pub mod test {
         let (mut coordinators, mut signers) =
             setup::<FireCoordinator<Aggregator>, SignerType>(10, 2);
         coordinators.truncate(1);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let late: u32 = 9;
 
         let begin = coordinators[0].start_dkg_round(None).unwrap();
@@ -5351,7 +5353,7 @@ pub mod test {
         let (mut coordinators, mut signers) =
             run_dkg::<FireCoordinator<Aggregator>, SignerType>(5, 2);
         coordinators.truncate(1);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let mut ask = |signers: &mut [Signer<SignerType>], request: &Packet| -> Vec<Packet> {
             signers
                 .iter_mut()

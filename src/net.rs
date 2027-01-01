@@ -928,7 +928,7 @@ impl Packet {
 mod test {
     use super::*;
     use crate::schnorr::ID;
-    use crate::util::create_rng;
+    use rand_core::OsRng;
     use rand_core::{CryptoRng, RngCore};
 
     #[derive(Clone, Debug)]
@@ -975,14 +975,14 @@ mod test {
 
     impl Default for TestConfig {
         fn default() -> Self {
-            let mut rng = create_rng();
+            let mut rng = OsRng;
             Self::new(&mut rng)
         }
     }
 
     #[test]
     fn dkg_begin_signature_covers_every_field() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let private_key = Scalar::random(&mut rng);
         let public_key = ecdsa::PublicKey::new(&private_key).unwrap();
         let begin = |dkg_id, key_dkg_id| DkgBegin { dkg_id, key_dkg_id };
@@ -1056,7 +1056,7 @@ mod test {
     #[test]
     fn dkg_public_shares_verify_msg() {
         let ctx = 0u64.to_be_bytes();
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let test_config = TestConfig::default();
         let public_shares = DkgPublicShares {
             dkg_id: 0,
@@ -1360,7 +1360,7 @@ mod test {
 
     #[test]
     fn dkg_public_shares_digest_covers_every_field() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let shares: BTreeMap<u32, DkgPublicShares> = (0..2u32)
             .map(|signer_id| (signer_id, digest_test_shares(signer_id, &mut rng)))
             .collect();
@@ -1500,7 +1500,7 @@ mod test {
 
     #[test]
     fn dkg_private_shares_digest_covers_every_field() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let shares: BTreeMap<u32, DkgPrivateShares> = (0..2u32)
             .map(|signer_id| (signer_id, digest_test_private_shares(signer_id, &mut rng)))
             .collect();

@@ -15,7 +15,7 @@ use crate::{
         point::{Point, G},
         scalar::Scalar,
     },
-    errors::{AggregatorError, DkgError, LoadError, NonceError, SigningError},
+    errors::{AggregatorError, DkgError, LoadError, SigningError},
     schnorr::ID,
     taproot::SchnorrProof,
     traits,
@@ -695,16 +695,6 @@ impl traits::Signer for Party {
         vec![self.gen_nonce(secret_key, rng)]
     }
 
-    fn compute_intermediate(
-        &self,
-        msg: &[u8],
-        signer_ids: &[u32],
-        _key_ids: &[u32],
-        nonces: &[PublicNonce],
-    ) -> Result<(Vec<Point>, Point), NonceError> {
-        compute::intermediate(msg, self.group_key, signer_ids, nonces)
-    }
-
     fn nonce_party_ids(signer_id: u32, _key_ids: &[u32]) -> Vec<u32> {
         vec![signer_id]
     }
@@ -847,7 +837,6 @@ mod tests {
     use hashbrown::{HashMap, HashSet};
     use num_traits::Zero;
 
-    use crate::util::create_rng;
     use crate::{
         curve::scalar::Scalar,
         traits::{
@@ -860,10 +849,11 @@ mod tests {
         },
         v2,
     };
+    use rand_core::OsRng;
 
     #[test]
     fn signer_gen_nonces() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let secret_key = Scalar::random(&mut rng);
         let id = 1;
         let key_ids = [1, 2, 3];
@@ -886,7 +876,7 @@ mod tests {
 
     #[test]
     fn party_save_load() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let key_ids = [1, 2, 3];
         let n: u32 = 10;
         let t: u32 = 7;
@@ -902,7 +892,7 @@ mod tests {
     #[test]
     fn clear_polys() {
         let ctx = 0u64.to_be_bytes();
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let key_ids = [1, 2, 3];
         let n: u32 = 10;
         let t: u32 = 7;
@@ -920,7 +910,7 @@ mod tests {
 
     #[test]
     fn aggregator_sign() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let msg = "It was many and many a year ago".as_bytes();
         let n_k: u32 = 10;
         let t: u32 = 7;

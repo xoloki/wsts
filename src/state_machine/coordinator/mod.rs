@@ -73,6 +73,7 @@ impl State {
 #[derive(thiserror::Error, Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
 /// The error type for the coordinator
+#[non_exhaustive]
 pub enum Error {
     /// A bad state change was made
     #[error("Bad State Change: {0}")]
@@ -98,9 +99,6 @@ pub enum Error {
     /// A bad sign_iter_id in received message
     #[error("Bad sign_iter_id: got {0} expected {1}")]
     BadSignIterId(u64, u64),
-    /// A malicious signer sent the received message
-    #[error("Malicious signer {0}")]
-    MaliciousSigner(u32),
     /// Signers acknowledged a different set of DKG public shares than the coordinator accepted
     #[error("DKG public shares digest mismatch from signers {0:?}")]
     DkgPublicSharesMismatch(Vec<u32>),
@@ -118,9 +116,6 @@ pub enum Error {
     /// SignatureAggregator error
     #[error("Aggregator: {0}")]
     Aggregator(AggregatorError),
-    /// Schnorr proof failed to verify
-    #[error("Schnorr Proof failed to verify")]
-    SchnorrProofFailed,
     /// No aggregate public key set
     #[error("No aggregate public key set")]
     MissingAggregatePublicKey,
@@ -621,14 +616,13 @@ pub mod test {
             SignRound, StateMachine,
         },
         traits::Signer as SignerTrait,
-        util::create_rng,
         vss::VSS,
     };
 
     static INIT: Once = Once::new();
 
     pub fn new_coordinator<Coordinator: CoordinatorTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let config = Config::new(10, 40, 28, Scalar::random(&mut rng));
         let coordinator = Coordinator::new(config.clone());
 
@@ -643,7 +637,7 @@ pub mod test {
     }
 
     pub fn coordinator_state_machine<Coordinator: CoordinatorTrait + StateMachine<State, Error>>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let config = Config::new(3, 3, 3, Scalar::random(&mut rng));
         let mut coordinator = Coordinator::new(config);
         assert!(coordinator.can_move_to(&State::DkgPublicDistribute).is_ok());
@@ -758,7 +752,7 @@ pub mod test {
     }
 
     pub fn start_dkg_round<Coordinator: CoordinatorTrait>(dkg_id: Option<u64>) {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let config = Config::new(10, 40, 28, Scalar::random(&mut rng));
         let mut coordinator = Coordinator::new(config);
         let result = coordinator.start_dkg_round(dkg_id);
@@ -864,7 +858,7 @@ pub mod test {
     }
 
     pub fn start_signing_round<Coordinator: CoordinatorTrait>(sign_id: Option<u64>) {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let config = Config::new(10, 40, 28, Scalar::random(&mut rng));
 
         let dkg_id = 1u64;
@@ -975,7 +969,7 @@ pub mod test {
                 .init();
         });
 
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let num_keys = num_signers * keys_per_signer;
         let threshold = (num_keys * 7) / 10;
         let dkg_threshold = (num_keys * 9) / 10;
@@ -1101,7 +1095,7 @@ pub mod test {
     ) -> Result<(Vec<Packet>, Vec<OperationResult>), StateMachineError> {
         let mut inbound_messages = vec![];
         let mut feedback_messages = vec![];
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         for signer in signers.iter_mut() {
             let outbound_messages = signer.process_inbound_messages(messages, &mut rng)?;
             let outbound_messages = signer_mutator(signer, outbound_messages);
@@ -1172,7 +1166,7 @@ pub mod test {
                         for comm in shares.comms.iter_mut() {
                             comm.1.poly.clear();
                         }
-                        let mut rng = create_rng();
+                        let mut rng = OsRng;
                         let kex_private_key = Scalar::random(&mut rng);
                         shares.kex_public_key = kex_private_key * G;
                         shares.kex_proof = crate::net::DkgPublicShares::kex_prove(
@@ -2295,7 +2289,7 @@ pub mod test {
     >() -> (Coordinator, Vec<OperationResult>) {
         let (mut coordinators, mut signers) = setup::<Coordinator, SignerType>(5, 2);
         let mut coordinator = coordinators.remove(0);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
 
         let begin = coordinator.start_dkg_round(None).unwrap();
         let mut packets = vec![];
@@ -2542,7 +2536,7 @@ pub mod test {
     >() -> (Coordinator, Vec<OperationResult>) {
         let (mut coordinators, mut signers) = setup::<Coordinator, SignerType>(5, 2);
         let mut coordinator = coordinators.remove(0);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let mut results = vec![];
 
         let begin = coordinator.start_dkg_round(None).unwrap();
@@ -2812,7 +2806,7 @@ pub mod test {
     ) {
         let (mut coordinators, mut signers) =
             setup::<Coordinator, SignerType>(num_signers, keys_per_signer);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let equivocator = 0usize;
         let victim = 1usize;
 
@@ -2902,7 +2896,7 @@ pub mod test {
     ) {
         let (mut coordinators, mut signers) =
             setup::<Coordinator, SignerType>(num_signers, keys_per_signer);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
 
         let dkg_begin = coordinators[0].start_dkg_round(None).unwrap();
         let (outbound, _) = feedback_messages(&mut coordinators, &mut signers, &[dkg_begin]);
@@ -2940,7 +2934,7 @@ pub mod test {
     ) {
         let (mut coordinators, mut signers) =
             setup::<Coordinator, SignerType>(num_signers, keys_per_signer);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let equivocator = 0usize;
         let victim = 1usize;
 
@@ -3039,7 +3033,7 @@ pub mod test {
     ) {
         let (mut coordinators, mut signers) =
             setup::<Coordinator, SignerType>(num_signers, keys_per_signer);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
 
         let dkg_begin = coordinators[0].start_dkg_round(None).unwrap();
         let mut outbound = vec![dkg_begin];
@@ -3107,7 +3101,7 @@ pub mod test {
         assert!(num_signers >= 3 && keys_per_signer >= 2);
         let (mut coordinators, mut signers) =
             run_dkg::<Coordinator, SignerType>(num_signers, keys_per_signer);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
 
         let nonce_request = coordinators[0]
             .start_signing_round(
@@ -3244,7 +3238,7 @@ pub mod test {
         signature_type: SignatureType,
     ) {
         assert!(num_signers >= 3 && keys_per_signer >= 2);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
 
         // Part 1: the coordinator tampers with the relayed request.
         let (mut coordinators, mut signers) =
@@ -3754,7 +3748,7 @@ pub mod test {
         SignerType: SignerTrait,
     >() {
         let (mut coordinators, mut signers) = run_dkg::<Coordinator, SignerType>(4, 2);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let old_key = coordinators[0].get_key().cloned().unwrap();
         let old_request = coordinators[0]
             .clone()
@@ -3796,7 +3790,7 @@ pub mod test {
         SignerType: SignerTrait,
     >() {
         let (mut coordinators, mut signers) = run_dkg::<Coordinator, SignerType>(4, 2);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let old_request = coordinators[0]
             .clone()
             .start_signing_round(MSG, SignatureType::Frost, None)
@@ -3855,7 +3849,7 @@ pub mod test {
         SignerType: SignerTrait,
     >() {
         let (mut coordinators, mut signers) = run_dkg::<Coordinator, SignerType>(4, 2);
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let private_key = coordinators[0].get_config().message_private_key;
         let mut old = [coordinators[0].clone()];
         let new_key = rekey(&mut coordinators, &mut signers);
@@ -3908,7 +3902,7 @@ pub mod test {
     /// Round ids only go up, on every component (#253), and a signing request is honoured only for
     /// the key held
     pub fn dkg_ids_strictly_increase<Coordinator: CoordinatorTrait, SignerType: SignerTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let (mut coordinators, mut signers) = run_dkg::<Coordinator, SignerType>(4, 2);
         let key_dkg_id = coordinators[0].get_key().unwrap().dkg_id;
         let private_key = coordinators[0].get_config().message_private_key;
@@ -4168,7 +4162,7 @@ pub mod test {
         signers: &mut [Signer<SignerType>],
         request: &Packet,
     ) -> Vec<Packet> {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         signers
             .iter_mut()
             .flat_map(|signer| {
@@ -4213,7 +4207,7 @@ pub mod test {
     /// Signing rounds under a key only go up, by `sign_id` and then `sign_iter_id`, on signers and
     /// coordinators, also after a restart; and an operator can lower a signer's count
     pub fn sign_ids_strictly_increase<Coordinator: CoordinatorTrait, SignerType: SignerTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let (mut coordinators, mut signers) = run_dkg::<Coordinator, SignerType>(4, 2);
         let key_dkg_id = coordinators[0].get_key().unwrap().dkg_id;
         let private_key = coordinators[0].get_config().message_private_key;
@@ -4368,7 +4362,7 @@ pub mod test {
     /// the application forgets `key_dkg_id`, the signer refuses the DKG round, which would
     /// otherwise destroy the key.
     pub fn signers_given_a_key<Coordinator: CoordinatorTrait, SignerType: SignerTrait>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let (coordinators, old) = run_dkg::<Coordinator, SignerType>(4, 2);
         // the key's round is well above the signers' own `dkg_id`, which starts at 0
         let mut key = coordinators[0].get_key().cloned().unwrap();
@@ -4565,7 +4559,7 @@ pub mod test {
             key_ids,
             old.network_private_key,
             old.public_keys.clone(),
-            &mut create_rng(),
+            &mut OsRng,
         )
         .unwrap();
         new.verify_packet_sigs = old.verify_packet_sigs;

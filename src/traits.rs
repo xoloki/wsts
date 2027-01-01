@@ -8,7 +8,7 @@ use std::fmt;
 use crate::{
     common::{MerkleRoot, Nonce, PolyCommitment, PublicNonce, Signature, SignatureShare},
     curve::{point::Point, scalar::Scalar},
-    errors::{AggregatorError, DkgError, LoadError, NonceError, SigningError},
+    errors::{AggregatorError, DkgError, LoadError, SigningError},
     taproot::SchnorrProof,
 };
 
@@ -120,15 +120,6 @@ pub trait Signer: Clone + Debug + PartialEq {
         rng: &mut RNG,
     ) -> Vec<PublicNonce>;
 
-    /// Compute intermediate values
-    fn compute_intermediate(
-        &self,
-        msg: &[u8],
-        signer_ids: &[u32],
-        key_ids: &[u32],
-        nonces: &[PublicNonce],
-    ) -> Result<(Vec<Point>, Point), NonceError>;
-
     /// The parties that the nonces of the signer `signer_id`, with the keys `key_ids`, are for, in
     /// the order the nonces are sent.  A signer sends exactly one nonce for each.
     fn nonce_party_ids(signer_id: u32, key_ids: &[u32]) -> Vec<u32>;
@@ -234,8 +225,8 @@ pub mod test_helpers {
         common::PolyCommitment,
         errors::{AggregatorError, DkgError, NonceError, SigningError},
         traits::Scalar,
-        util::create_rng,
     };
+    use rand_core::OsRng;
 
     /// Run DKG on the passed signers
     pub fn dkg<RNG: RngCore + CryptoRng, Signer: super::Signer>(
@@ -324,7 +315,7 @@ pub mod test_helpers {
         let T: u32 = 7;
         let signer_ids: Vec<Vec<u32>> = vec![vec![1, 2, 3], vec![4, 5], vec![6, 7, 8], vec![9, 10]];
         let missing_key_ids = vec![1, 7];
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let mut signers: Vec<Signer> = signer_ids
             .iter()
             .enumerate()
@@ -349,7 +340,7 @@ pub mod test_helpers {
         let num_signers: u32 = 4;
         let threshold: u32 = 7;
         let signer_ids: Vec<Vec<u32>> = vec![vec![1, 2, 3], vec![4, 5], vec![6, 7, 8], vec![9, 10]];
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let ctx = 0u64.to_be_bytes();
         let mut signers: Vec<Signer> = signer_ids
             .iter()
@@ -409,7 +400,7 @@ pub mod test_helpers {
         let num_signers: u32 = 4;
         let threshold: u32 = 7;
         let signer_ids: Vec<Vec<u32>> = vec![vec![1, 2, 3, 4], vec![5, 6, 7], vec![8, 9], vec![10]];
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let mut signers: Vec<Signer> = signer_ids
             .iter()
             .enumerate()
@@ -443,7 +434,7 @@ pub mod test_helpers {
 
     /// Run compute secrets with one party's commitment, and its proof, filed under another party
     pub fn run_compute_secrets_copied_commitment<Signer: super::Signer>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let ctx = 0u64.to_be_bytes();
         let key_ids: [&[u32]; 3] = [&[1, 2], &[3], &[4, 5]];
         let mut signers: Vec<Signer> = (0u32..)
@@ -484,7 +475,7 @@ pub mod test_helpers {
         let num_signers: u32 = 4;
         let threshold: u32 = 7;
         let signer_ids: Vec<Vec<u32>> = vec![vec![1, 2, 3, 4], vec![5, 6, 7], vec![8, 9], vec![10]];
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let mut signers: Vec<Signer> = signer_ids
             .iter()
             .enumerate()
@@ -545,7 +536,7 @@ pub mod test_helpers {
     /// each party, instead of leaving some out
     #[allow(non_snake_case)]
     pub fn run_sign_with_wrong_nonce_count<Signer: super::Signer, Aggregator: super::Aggregator>() {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let key_ids: Vec<Vec<u32>> = vec![vec![1, 2], vec![3, 4], vec![5, 6]];
         let mut signers: Vec<Signer> = (0u32..)
             .zip(&key_ids)
@@ -592,8 +583,6 @@ pub mod test_helpers {
                 for result in results {
                     assert_eq!(result.unwrap_err(), SigningError::Nonce(expected.clone()));
                 }
-                let result = signer.compute_intermediate(msg, &signer_ids, &all_key_ids, bad);
-                assert_eq!(result.unwrap_err(), expected);
             }
             let expected = AggregatorError::BadNonceLen(parties, bad.len());
             let result = aggregator.sign(msg, bad, &shares, &all_key_ids);
@@ -618,14 +607,14 @@ mod test {
         common::PublicNonce,
         curve::scalar::Scalar,
         errors::{AggregatorError, LoadError, SigningError},
-        util::create_rng,
         v2,
     };
+    use rand_core::OsRng;
 
     const KEY_IDS: [&[u32]; 3] = [&[1, 2], &[3], &[4, 5]];
 
     fn new_signers<Signer: SignerTrait>() -> Vec<Signer> {
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         (0u32..)
             .zip(KEY_IDS)
             .map(|(id, key_ids)| Signer::new(id, key_ids, 3, 5, 3, &mut rng))
@@ -638,7 +627,7 @@ mod test {
         let before_dkg = signers[0].save();
         assert!(Signer::load(&before_dkg).unwrap() == signers[0]);
 
-        dkg(&mut signers, &mut create_rng()).unwrap();
+        dkg(&mut signers, &mut OsRng).unwrap();
         let state = signers[0].save();
         assert!(Signer::load(&state).unwrap() == signers[0]);
 
@@ -694,7 +683,7 @@ mod test {
     #[test]
     fn signing_without_a_key_v2() {
         let signer = &mut new_signers::<v2::Signer>()[0];
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let nonces: Vec<PublicNonce> = signer.gen_nonces(&Scalar::random(&mut rng), &mut rng);
         for result in [
             SignerTrait::sign(signer, b"msg", &[0], &[1, 2], &nonces),
@@ -711,9 +700,7 @@ mod test {
         let mut state = new_signers::<Signer>()[1].save();
         state.parties[0].1.polynomial = Some(Polynomial::new(vec![]));
         let signer = Signer::load(&state).unwrap();
-        assert!(signer
-            .get_poly_commitments(&[], &mut create_rng())
-            .is_empty());
+        assert!(signer.get_poly_commitments(&[], &mut OsRng).is_empty());
     }
 
     #[test]
@@ -741,7 +728,7 @@ mod test {
             assert_eq!(result, Err(AggregatorError::MissingGroupKey));
         }
 
-        let mut rng = create_rng();
+        let mut rng = OsRng;
         let comms: HashMap<u32, _> = new_signers::<Signer>()
             .iter()
             .flat_map(|s| s.get_poly_commitments(&[], &mut rng))
