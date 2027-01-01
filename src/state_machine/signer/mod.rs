@@ -1608,6 +1608,9 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             return Ok(vec![]);
         };
 
+        // A party has one polynomial commitment.  A message that names a party twice is refused
+        // whole, as in the coordinators: the sender has not said which commitment is the party's.
+        let mut party_ids = HashSet::new();
         for (party_id, _) in &dkg_public_shares.comms {
             if !SignerType::validate_party_id(
                 signer_id,
@@ -1615,6 +1618,10 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
                 &self.public_keys.signer_key_ids,
             ) {
                 warn!(%signer_id, %party_id, "signer sent polynomial commitment for wrong party");
+                return Ok(vec![]);
+            }
+            if !party_ids.insert(*party_id) {
+                warn!(%signer_id, %party_id, "signer sent more than one polynomial commitment for a party");
                 return Ok(vec![]);
             }
         }
@@ -2238,6 +2245,29 @@ pub mod test {
             .map(|comm| (comm.id.id.get_u32(), comm.clone()))
             .collect();
         let kex_private_key = Scalar::random(&mut rng);
+
+        // a message that names a party twice is refused, whether or not the commitments differ,
+        // and does not stop the sender's proper message from being accepted
+        let (party_id, comm) = comms[0].clone();
+        let mut other = comm.clone();
+        other.poly[0] += G;
+        for repeated in [comm, other] {
+            let mut comms = comms.clone();
+            comms.push((party_id, repeated));
+            let kex_proof = DkgPublicShares::kex_prove(0, 0, &comms, &kex_private_key, &mut rng);
+            let public_share = DkgPublicShares {
+                dkg_id: 0,
+                signer_id: 0,
+                comms,
+                kex_public_key: Point::from(kex_private_key),
+                kex_proof,
+            };
+            assert!(public_share.kex_verify());
+            let before = signer.clone();
+            assert!(signer.dkg_public_share(&public_share).unwrap().is_empty());
+            assert_eq!(signer, before);
+        }
+
         let kex_proof = DkgPublicShares::kex_prove(0, 0, &comms, &kex_private_key, &mut rng);
         let public_share = DkgPublicShares {
             dkg_id: 0,
