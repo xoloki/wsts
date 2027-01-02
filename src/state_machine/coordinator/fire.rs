@@ -18,8 +18,8 @@ use crate::{
     },
     state_machine::{
         coordinator::{
-            private_shares_refusal, Config, Coordinator as CoordinatorTrait, Error, KeyState,
-            SavedState, SignRoundInfo, State,
+            private_shares_refusal, shares_are_for_nonces, Config, Coordinator as CoordinatorTrait,
+            Error, KeyState, SavedState, SignRoundInfo, State,
         },
         DkgError, OperationResult, SignError, SignRound, StateMachine,
     },
@@ -1360,7 +1360,8 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
                     "Ignoring NonceResponse from a signer marked as malicious"
                 );
                 // Ignored, not an error.  This signer was marked when a signing round timed out
-                // waiting for its signature share, and it stays out of every round after that.
+                // waiting for its signature share, or when its signature shares were not for its
+                // own keys and parties, and it stays out of every round after that.
                 // The round goes on with the other signers.
                 return Ok(());
             }
@@ -1498,7 +1499,10 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         }
 
         // we were waiting on you, and you sent a packet for this sign round, so we won't take
-        // another packet from you
+        // another packet from you.  If the checks below refuse the packet, its sender is marked as
+        // malicious, so that the next iteration leaves it out: the timeout can't, because it
+        // marks the signers still on the wait list.  An honest signer passes them at every
+        // coordinator, as they use only its own messages and the configuration.
         response_info
             .sign_wait_signer_ids
             .remove(&sig_share_response.signer_id);
@@ -1543,7 +1547,19 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         }
 
         if *signer_key_ids != sig_share_response_key_ids {
-            warn!(signer_id = %sig_share_response.signer_id, "SignatureShareResponse key_ids didn't match config");
+            warn!(signer_id = %sig_share_response.signer_id, "SignatureShareResponse key_ids didn't match config, mark signer as malicious");
+            self.malicious_signer_ids
+                .insert(sig_share_response.signer_id);
+            return Err(Error::BadKeyIDsForSigner(sig_share_response.signer_id));
+        }
+
+        let nonce_response = response_info
+            .public_nonces
+            .get(&sig_share_response.signer_id);
+        if !shares_are_for_nonces::<Aggregator>(nonce_response, sig_share_response) {
+            warn!(signer_id = %sig_share_response.signer_id, "SignatureShareResponse shares are not for the signer's parties, mark signer as malicious");
+            self.malicious_signer_ids
+                .insert(sig_share_response.signer_id);
             return Err(Error::BadKeyIDsForSigner(sig_share_response.signer_id));
         }
 
@@ -1583,7 +1599,21 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             .get(&self.message)
             .ok_or(Error::MissingMessageNonceInfo)?;
         if message_nonce.sign_wait_signer_ids.is_empty() {
-            // Calculate the aggregate signature
+            // A signer whose response was refused has no shares here, and the others made theirs
+            // for a set that includes it.  That fault has been reported, so wait for the retry.
+            if let Some(signer_id) = message_nonce
+                .public_nonces
+                .keys()
+                .find(|signer_id| !self.signature_shares.contains_key(*signer_id))
+            {
+                warn!(sign_id = %self.current_sign_id, %signer_id, "Have nonces but no signature shares from signer, not aggregating");
+                return Ok(());
+            }
+
+            // Calculate the aggregate signature.  If a share does not verify, the aggregator names
+            // its party and nobody is marked: the signers made their shares for the signing set
+            // of the coordinator whose request they answered, and if this one is following that
+            // round with another set, honest shares don't verify here.
             let nonce_responses = message_nonce
                 .public_nonces
                 .values()
@@ -1603,14 +1633,9 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             let shares = message_nonce
                 .public_nonces
                 .keys()
-                .flat_map(|i| {
-                    if let Some(shares) = self.signature_shares.get(i) {
-                        shares.clone()
-                    } else {
-                        warn!(sign_id = %self.current_sign_id, signer_id = %i, "Have nonces but no signature shares from signer");
-                        vec![]
-                    }
-                })
+                .filter_map(|signer_id| self.signature_shares.get(signer_id))
+                .flatten()
+                .cloned()
                 .collect::<Vec<SignatureShare>>();
 
             debug!(
@@ -2714,8 +2739,10 @@ pub mod test {
             signer_ids: (0..coordinator.config.num_signers).collect(),
         });
 
+        // signer 0 has the key 1, and its share is for the party its nonce is for
+        let party_id = Aggregator::nonce_party_ids(0, &[1])[0];
         let signature_share = SignatureShare {
-            id: 1,
+            id: party_id,
             z_i: Scalar::random(&mut rng),
             key_ids: vec![1],
         };
@@ -2738,12 +2765,26 @@ pub mod test {
             .unwrap();
         assert_eq!(0, coordinator.signature_shares.len());
 
-        // add the signer to the wait list then verify that the signature share is accepted
+        // add the signer to the wait list, with its nonce, then verify that the signature share
+        // is accepted.  Signer 1 stays on the list, so that nothing is aggregated yet.
+        let nonce_response = NonceResponse {
+            dkg_id: 0,
+            sign_id: 0,
+            sign_iter_id: 0,
+            signer_id: 0,
+            key_ids: vec![1],
+            nonces: vec![PublicNonce {
+                D: Point::from(Scalar::random(&mut rng)),
+                E: Point::from(Scalar::random(&mut rng)),
+            }],
+            message: coordinator.message.clone(),
+        };
         let response_info = coordinator
             .message_nonces
             .entry(coordinator.message.clone())
             .or_default();
-        response_info.sign_wait_signer_ids.insert(0);
+        response_info.public_nonces.insert(0, nonce_response);
+        response_info.sign_wait_signer_ids.extend([0, 1]);
 
         coordinator
             .gather_sig_shares(&packet, signature_type)
@@ -2758,7 +2799,7 @@ pub mod test {
         response_info.sign_wait_signer_ids.insert(0);
 
         let dup_signature_share = SignatureShare {
-            id: 1,
+            id: party_id,
             z_i: Scalar::random(&mut rng),
             key_ids: vec![1],
         };
@@ -5708,5 +5749,426 @@ pub mod test {
             FireCoordinator<v2::Aggregator>,
             v2::Signer,
         >();
+    }
+
+    /// What a signer does wrong with its signature shares
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum BadShares {
+        /// A share that doesn't verify
+        Value,
+        /// A share that leaves out one of the signer's key IDs
+        KeyIds,
+        /// A share under the ID of another signer's party
+        PartyId,
+        /// The right shares in another order, or one of them twice
+        Order,
+        /// No answer at all
+        Silent,
+    }
+
+    impl BadShares {
+        /// Whether the coordinators can tell from the response alone that it is wrong
+        fn is_refused_at_receipt(self) -> bool {
+            matches!(self, Self::KeyIds | Self::PartyId | Self::Order)
+        }
+    }
+
+    /// The signers a `SignatureShareRequest` asks, and the first party of each
+    fn asked_for_shares<Aggregator: AggregatorTrait>(packet: &Packet) -> Vec<(u32, u32)> {
+        let Message::SignatureShareRequest(request) = &packet.msg else {
+            panic!("expected a SignatureShareRequest, got {:?}", packet.msg);
+        };
+        request
+            .nonce_responses
+            .iter()
+            .map(|response| {
+                let party_ids = Aggregator::nonce_party_ids(response.signer_id, &response.key_ids);
+                (response.signer_id, party_ids[0])
+            })
+            .collect()
+    }
+
+    /// Run a signing round up to the signature shares, with each of `bad_signers` doing `fault`,
+    /// and return the results of the round so far
+    fn sign_with_bad_shares<Aggregator: AggregatorTrait, SignerType: SignerTrait>(
+        coordinators: &mut [FireCoordinator<Aggregator>],
+        signers: &mut [Signer<SignerType>],
+        request: Packet,
+        bad_signers: &[u32],
+        fault: BadShares,
+    ) -> Vec<OperationResult> {
+        let (share_requests, results) = feedback_messages(coordinators, signers, &[request]);
+        assert!(results.is_empty(), "{results:?}");
+        let asked = asked_for_shares::<Aggregator>(&share_requests[0]);
+        for bad in bad_signers {
+            assert!(asked.iter().any(|(signer_id, _)| signer_id == bad));
+        }
+        // a party of a signer that takes part and does nothing wrong
+        let (_, honest_party) = *asked
+            .iter()
+            .find(|(signer_id, _)| !bad_signers.contains(signer_id))
+            .expect("an honest signer was asked");
+
+        let (outbound, results) =
+            feedback_mutated_messages(coordinators, signers, &share_requests, |signer, packets| {
+                if !bad_signers.contains(&signer.signer_id) {
+                    return packets;
+                }
+                let mut sent = vec![];
+                for mut packet in packets {
+                    let Message::SignatureShareResponse(response) = &mut packet.msg else {
+                        sent.push(packet);
+                        continue;
+                    };
+                    let shares = &mut response.signature_shares;
+                    match fault {
+                        BadShares::Value => shares[0].z_i += Scalar::from(1),
+                        BadShares::KeyIds => {
+                            shares.last_mut().unwrap().key_ids.pop();
+                        }
+                        BadShares::PartyId => shares[0].id = honest_party,
+                        BadShares::Order if shares.len() > 1 => shares.reverse(),
+                        BadShares::Order => shares.push(shares[0].clone()),
+                        BadShares::Silent => continue,
+                    }
+                    sent.push(packet);
+                }
+                sent
+            });
+        assert!(outbound.is_empty(), "{outbound:?}");
+        results
+    }
+
+    /// The first party of `signer_id`
+    fn first_party_of<Aggregator: AggregatorTrait>(
+        coordinator: &FireCoordinator<Aggregator>,
+        signer_id: u32,
+    ) -> u32 {
+        let key_ids = &coordinator.config.public_keys.signer_key_ids[&signer_id];
+        let mut key_ids: Vec<u32> = key_ids.iter().copied().collect();
+        key_ids.sort_unstable();
+        Aggregator::nonce_party_ids(signer_id, &key_ids)[0]
+    }
+
+    /// Every coordinator has marked exactly `marked`
+    fn assert_marked<Aggregator: AggregatorTrait>(
+        coordinators: &[FireCoordinator<Aggregator>],
+        marked: &[u32],
+        what: &str,
+    ) {
+        let marked: HashSet<u32> = marked.iter().copied().collect();
+        for coordinator in coordinators {
+            assert_eq!(coordinator.malicious_signer_ids, marked, "{what}");
+        }
+    }
+
+    /// A signature share response that is wrong in itself gets its sender marked, is reported
+    /// once, and the next iteration signs without that signer.  A share that only fails to verify
+    /// is reported and marks nobody.  No other signer is ever marked, also not the one whose party
+    /// a share was sent under.
+    fn refused_share_response_marks_its_sender<
+        Aggregator: AggregatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        let msg = b"It was many and many a year ago";
+        let faults = [
+            BadShares::Value,
+            BadShares::KeyIds,
+            BadShares::PartyId,
+            BadShares::Order,
+            BadShares::Silent,
+        ];
+        // the first signer to answer, and the last
+        for bad in [0u32, 3] {
+            for fault in faults {
+                let what = format!("signer {bad}, {fault:?}");
+                let (mut coordinators, mut signers) =
+                    run_dkg::<FireCoordinator<Aggregator>, SignerType>(5, 2);
+                let key = coordinators[0].get_aggregate_public_key().unwrap();
+                let request = coordinators[0]
+                    .start_signing_round(msg, SignatureType::Frost, None)
+                    .unwrap();
+
+                let results =
+                    sign_with_bad_shares(&mut coordinators, &mut signers, request, &[bad], fault);
+                match (fault, results.as_slice()) {
+                    (BadShares::Silent, []) => {}
+                    (
+                        BadShares::Value,
+                        [OperationResult::SignError(SignError::Coordinator(Error::Aggregator(
+                            AggregatorError::BadPartySigs(parties),
+                        )))],
+                    ) => {
+                        // only the share that was changed
+                        assert_eq!(*parties, [first_party_of(&coordinators[0], bad)]);
+                    }
+                    (
+                        BadShares::KeyIds | BadShares::PartyId | BadShares::Order,
+                        [OperationResult::SignError(SignError::Coordinator(
+                            Error::BadKeyIDsForSigner(signer_id),
+                        ))],
+                    ) => assert_eq!(*signer_id, bad),
+                    _ => panic!("{what}: unexpected results {results:?}"),
+                }
+                let mut marked = vec![];
+                if fault.is_refused_at_receipt() {
+                    marked.push(bad);
+                }
+                assert_marked(&coordinators, &marked, &what);
+                assert_eq!(
+                    coordinators[0].state,
+                    State::SigShareGather(SignatureType::Frost)
+                );
+
+                // the timeout starts the next iteration, and marks the silent signer
+                let (retry, result) = force_timeout(&mut coordinators);
+                assert!(result.is_none(), "{what}: {result:?}");
+                if fault == BadShares::Silent {
+                    marked.push(bad);
+                }
+                assert_marked(&coordinators, &marked, &what);
+                let retry = retry.expect("a new iteration");
+                let Message::NonceRequest(nonce_request) = &retry.msg else {
+                    panic!("expected a NonceRequest, got {:?}", retry.msg);
+                };
+                assert_eq!(nonce_request.sign_iter_id, 2);
+
+                // every signer answers properly now, and a marked one is still left out
+                let (share_requests, results) =
+                    feedback_messages(&mut coordinators, &mut signers, &[retry]);
+                assert!(results.is_empty(), "{what}: {results:?}");
+                let asked = asked_for_shares::<Aggregator>(&share_requests[0]);
+                assert_eq!(
+                    asked.iter().any(|(signer_id, _)| *signer_id == bad),
+                    marked.is_empty(),
+                    "{what}: asked {asked:?}"
+                );
+                let (_, results) =
+                    feedback_messages(&mut coordinators, &mut signers, &share_requests);
+                let [OperationResult::Sign(signature)] = results.as_slice() else {
+                    panic!("{what}: expected a signature, got {results:?}");
+                };
+                assert!(signature.verify(&key, msg));
+                assert_marked(&coordinators, &marked, &what);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn refused_share_response_marks_its_sender_v1() {
+        refused_share_response_marks_its_sender::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn refused_share_response_marks_its_sender_v2() {
+        refused_share_response_marks_its_sender::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// When refused responses leave too few keys to sign, the timeout says so and names the
+    /// signers.  Each refused response is reported once.
+    fn refused_share_responses_leave_too_few_signers<
+        Aggregator: AggregatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        let (mut coordinators, mut signers) =
+            run_dkg::<FireCoordinator<Aggregator>, SignerType>(5, 2);
+        let request = coordinators[0]
+            .start_signing_round(b"message", SignatureType::Frost, None)
+            .unwrap();
+
+        let results = sign_with_bad_shares(
+            &mut coordinators,
+            &mut signers,
+            request,
+            &[1, 2],
+            BadShares::PartyId,
+        );
+        let [OperationResult::SignError(SignError::Coordinator(Error::BadKeyIDsForSigner(1))), OperationResult::SignError(SignError::Coordinator(Error::BadKeyIDsForSigner(2)))] =
+            results.as_slice()
+        else {
+            panic!("unexpected results {results:?}");
+        };
+        assert_marked(&coordinators, &[1, 2], "two refused responses");
+
+        // 6 of 10 keys are left, and 7 are needed
+        let (retry, result) = force_timeout(&mut coordinators);
+        assert!(retry.is_none(), "{retry:?}");
+        let Some(OperationResult::SignError(SignError::InsufficientSigners(mut named))) = result
+        else {
+            panic!("expected InsufficientSigners, got {result:?}");
+        };
+        named.sort_unstable();
+        assert_eq!(named, [1, 2]);
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn refused_share_responses_leave_too_few_signers_v1() {
+        refused_share_responses_leave_too_few_signers::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn refused_share_responses_leave_too_few_signers_v2() {
+        refused_share_responses_leave_too_few_signers::<v2::Aggregator, v2::Signer>();
+    }
+
+    /// A coordinator that follows a round another one leads can gather another signing set, when
+    /// the nonce responses reach it in another order.  The signers make their shares for the
+    /// leader's set, so for the follower they don't verify, or are not the ones it waits for.
+    /// Nothing is wrong with any signer, and the follower must mark none of them for a share.
+    /// This is why `BadPartySigs` marks nobody.  (yankee found it.)
+    fn follower_with_another_signing_set_marks_nobody_for_shares<
+        Aggregator: AggregatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        let mut rng = OsRng;
+        // signers 0, 1 and 2 hold one key each and signer 3 holds four; five of seven keys sign.
+        // So signers 0 and 3 are a signing set, and so are all four.
+        let weights = [1u32, 1, 1, 4];
+        let (num_signers, num_keys, threshold) = (4u32, 7u32, 5u32);
+        let private_keys: Vec<Scalar> = weights.iter().map(|_| Scalar::random(&mut rng)).collect();
+        let mut public_keys = crate::state_machine::PublicKeys::default();
+        let mut signer_key_ids = vec![];
+        let mut next_key_id = 1u32;
+        for (signer_id, weight) in (0u32..).zip(weights) {
+            let public_key = ecdsa::PublicKey::new(&private_keys[signer_id as usize]).unwrap();
+            let key_ids: Vec<u32> = (next_key_id..next_key_id + weight).collect();
+            next_key_id += weight;
+            public_keys.signers.insert(signer_id, public_key);
+            for key_id in &key_ids {
+                public_keys.key_ids.insert(*key_id, public_key);
+            }
+            public_keys
+                .signer_key_ids
+                .insert(signer_id, key_ids.iter().copied().collect());
+            signer_key_ids.push(key_ids);
+        }
+
+        // the order in which the nonce responses reach the leader, and the follower
+        for (leader_order, follower_order) in [
+            ([0u32, 1, 2, 3], [3u32, 0, 1, 2]),
+            ([3, 0, 1, 2], [0, 1, 2, 3]),
+        ] {
+            let mut signers: Vec<Signer<SignerType>> = (0u32..)
+                .zip(&signer_key_ids)
+                .map(|(signer_id, key_ids)| {
+                    let mut signer = Signer::new(
+                        threshold,
+                        num_keys,
+                        num_signers,
+                        num_keys,
+                        signer_id,
+                        key_ids.clone(),
+                        private_keys[signer_id as usize],
+                        public_keys.clone(),
+                        &mut rng,
+                    )
+                    .unwrap();
+                    signer.verify_packet_sigs = false;
+                    signer
+                })
+                .collect();
+            let mut coordinators: Vec<FireCoordinator<Aggregator>> = private_keys[..2]
+                .iter()
+                .map(|private_key| {
+                    FireCoordinator::new(Config {
+                        public_keys: public_keys.clone(),
+                        verify_packet_sigs: false,
+                        ..Config::new(num_signers, num_keys, threshold, *private_key)
+                    })
+                })
+                .collect();
+
+            // DKG, with everything delivered to everyone in the same order
+            let mut pending = vec![coordinators[0].start_dkg_round(None).unwrap()];
+            let mut key = None;
+            while !pending.is_empty() {
+                let (outbound, results) =
+                    feedback_messages(&mut coordinators, &mut signers, &pending);
+                if let [OperationResult::Dkg(point)] = results.as_slice() {
+                    key = Some(*point);
+                }
+                pending = outbound;
+            }
+            let key = key.expect("DKG completes");
+
+            // coordinator 0 leads a signing round, and coordinator 1 follows it
+            let msg = b"message";
+            let request = coordinators[0]
+                .start_signing_round(msg, SignatureType::Frost, None)
+                .unwrap();
+            coordinators[1].process(&request).unwrap();
+            let mut nonces = HashMap::new();
+            for signer in signers.iter_mut() {
+                let mut replies = signer
+                    .process_inbound_messages(std::slice::from_ref(&request), &mut rng)
+                    .unwrap();
+                nonces.insert(signer.signer_id, replies.remove(0));
+            }
+            let mut share_request = None;
+            for signer_id in leader_order {
+                let (packet, _) = coordinators[0].process(&nonces[&signer_id]).unwrap();
+                share_request = share_request.or(packet);
+            }
+            for signer_id in follower_order {
+                coordinators[1].process(&nonces[&signer_id]).unwrap();
+            }
+            let share_request = share_request.expect("the leader has enough nonces");
+            let signing_set = |coordinator: &FireCoordinator<Aggregator>| -> Vec<u32> {
+                let nonces = &coordinator.message_nonces[&coordinator.message];
+                nonces.public_nonces.keys().copied().collect()
+            };
+            assert_ne!(signing_set(&coordinators[0]), signing_set(&coordinators[1]));
+
+            // the signers answer the leader's request
+            let mut shares = vec![];
+            for signer in signers.iter_mut() {
+                shares.extend(
+                    signer
+                        .process_inbound_messages(std::slice::from_ref(&share_request), &mut rng)
+                        .unwrap(),
+                );
+            }
+            let mut results = [vec![], vec![]];
+            for (coordinator, results) in coordinators.iter_mut().zip(results.iter_mut()) {
+                for share in &shares {
+                    results.extend(coordinator.process(share).unwrap().1);
+                }
+            }
+
+            // the leader signs
+            let [OperationResult::Sign(signature)] = results[0].as_slice() else {
+                panic!("expected a signature from the leader, got {:?}", results[0]);
+            };
+            assert!(signature.verify(&key, msg));
+            // the follower does not, and has marked no signer for a share
+            assert!(
+                matches!(
+                    results[1].as_slice(),
+                    [] | [OperationResult::SignError(SignError::Coordinator(
+                        Error::Aggregator(AggregatorError::BadPartySigs(_))
+                    ))]
+                ),
+                "{:?}",
+                results[1]
+            );
+            assert_marked(
+                &coordinators,
+                &[],
+                "leader and follower with different sets",
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn follower_with_another_signing_set_marks_nobody_for_shares_v1() {
+        follower_with_another_signing_set_marks_nobody_for_shares::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn follower_with_another_signing_set_marks_nobody_for_shares_v2() {
+        follower_with_another_signing_set_marks_nobody_for_shares::<v2::Aggregator, v2::Signer>();
     }
 }

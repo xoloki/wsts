@@ -14,8 +14,8 @@ use crate::{
     },
     state_machine::{
         coordinator::{
-            private_shares_refusal, Config, Coordinator as CoordinatorTrait, Error, KeyState,
-            SavedState, SignRoundInfo, State,
+            private_shares_refusal, shares_are_for_nonces, Config, Coordinator as CoordinatorTrait,
+            Error, KeyState, SavedState, SignRoundInfo, State,
         },
         DkgError, OperationResult, SignError, SignRound, StateMachine,
     },
@@ -1062,6 +1062,12 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
 
             if *signer_key_ids != sig_share_response_key_ids {
                 warn!(signer_id = %sig_share_response.signer_id, "SignatureShareResponse key_ids didn't match config");
+                return Ok(());
+            }
+
+            let nonce_response = self.public_nonces.get(&sig_share_response.signer_id);
+            if !shares_are_for_nonces::<Aggregator>(nonce_response, sig_share_response) {
+                warn!(signer_id = %sig_share_response.signer_id, "SignatureShareResponse shares are not for the signer's parties");
                 return Ok(());
             }
 
@@ -2341,8 +2347,22 @@ pub mod test {
             signer_ids: (0..coordinator.config.num_signers).collect(),
         });
 
+        let nonce_response = NonceResponse {
+            dkg_id: 0,
+            sign_id: 0,
+            sign_iter_id: 0,
+            signer_id: 0,
+            key_ids: vec![1],
+            nonces: vec![PublicNonce {
+                D: Point::from(Scalar::random(&mut rng)),
+                E: Point::from(Scalar::random(&mut rng)),
+            }],
+            message: coordinator.message.clone(),
+        };
+        // signer 0 has the key 1, and its share is for the party its nonce is for
+        let party_id = Aggregator::nonce_party_ids(0, &[1])[0];
         let signature_share = SignatureShare {
-            id: 1,
+            id: party_id,
             z_i: Scalar::random(&mut rng),
             key_ids: vec![1],
         };
@@ -2358,6 +2378,13 @@ pub mod test {
             msg: Message::SignatureShareResponse(sig_share_response.clone()),
             sig: Default::default(),
         };
+        // a share from a signer that sent no nonce is ignored
+        coordinator
+            .gather_sig_shares(&packet, signature_type)
+            .unwrap();
+        assert_eq!(0, coordinator.signature_shares.len());
+
+        coordinator.public_nonces.insert(0, nonce_response);
         coordinator
             .gather_sig_shares(&packet, signature_type)
             .unwrap();
@@ -2365,7 +2392,7 @@ pub mod test {
 
         // check that a duplicate private share is ignored
         let dup_signature_share = SignatureShare {
-            id: 1,
+            id: party_id,
             z_i: Scalar::random(&mut rng),
             key_ids: vec![1],
         };
@@ -3352,5 +3379,98 @@ pub mod test {
             FrostCoordinator<v2::Aggregator>,
             v2::Signer,
         >();
+    }
+
+    /// A response whose shares are not for its signer's own parties, in the order of its nonces,
+    /// is ignored like one with the wrong key IDs.  If it were aggregated, the aggregator would
+    /// name honest parties.  The signer's proper response is still accepted afterwards.
+    fn shares_for_other_parties_are_ignored<
+        Aggregator: AggregatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        let msg = b"message";
+        let (mut coordinators, mut signers) =
+            run_dkg::<FrostCoordinator<Aggregator>, SignerType>(5, 2);
+        let key = coordinators[0].get_aggregate_public_key().unwrap();
+        let request = coordinators[0]
+            .start_signing_round(msg, SignatureType::Frost, None)
+            .unwrap();
+        let (share_requests, results) =
+            feedback_messages(&mut coordinators, &mut signers, &[request]);
+        assert!(results.is_empty(), "{results:?}");
+
+        // every signer answers, and the answers of signer 0 are kept back
+        let mut kept_back = vec![];
+        let mut rng = OsRng;
+        let mut responses = vec![];
+        for signer in signers.iter_mut() {
+            let replies = signer
+                .process_inbound_messages(&share_requests, &mut rng)
+                .unwrap();
+            if signer.signer_id == 0 {
+                kept_back = replies;
+            } else {
+                responses.extend(replies);
+            }
+        }
+        let [proper] = kept_back.as_slice() else {
+            panic!("expected one response from signer 0, got {kept_back:?}");
+        };
+        let Message::SignatureShareResponse(response) = &proper.msg else {
+            panic!("expected a SignatureShareResponse, got {:?}", proper.msg);
+        };
+        let other_party = match &responses[0].msg {
+            Message::SignatureShareResponse(other) => other.signature_shares[0].id,
+            other => panic!("expected a SignatureShareResponse, got {other:?}"),
+        };
+
+        let mut under_another_party = response.clone();
+        under_another_party.signature_shares[0].id = other_party;
+        let mut one_share_twice = response.clone();
+        let share = one_share_twice.signature_shares[0].clone();
+        one_share_twice.signature_shares.push(share);
+        let mut reversed = response.clone();
+        reversed.signature_shares.reverse();
+        let mut wrong = vec![under_another_party, one_share_twice];
+        if reversed != *response {
+            wrong.push(reversed);
+        }
+
+        let coordinator = &mut coordinators[0];
+        for response in responses {
+            let (_, result) = coordinator.process(&response).unwrap();
+            assert!(result.is_none(), "{result:?}");
+        }
+        for response in wrong {
+            let packet = Packet {
+                version: WIRE_VERSION,
+                msg: Message::SignatureShareResponse(response),
+                sig: vec![],
+            };
+            let (_, result) = coordinator.process(&packet).unwrap();
+            assert!(result.is_none(), "{result:?}");
+            assert!(!coordinator.signature_shares.contains_key(&0));
+            assert_eq!(
+                coordinator.state,
+                State::SigShareGather(SignatureType::Frost)
+            );
+        }
+
+        let (_, result) = coordinator.process(proper).unwrap();
+        let Some(OperationResult::Sign(signature)) = result else {
+            panic!("expected a signature, got {result:?}");
+        };
+        assert!(signature.verify(&key, msg));
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn shares_for_other_parties_are_ignored_v1() {
+        shares_for_other_parties_are_ignored::<v1::Aggregator, v1::Signer>();
+    }
+
+    #[test]
+    fn shares_for_other_parties_are_ignored_v2() {
+        shares_for_other_parties_are_ignored::<v2::Aggregator, v2::Signer>();
     }
 }

@@ -7,7 +7,10 @@ use crate::{
         scalar::Scalar,
     },
     errors::{AggregatorError, NonceError},
-    net::{DkgEnd, DkgPrivateShares, DkgPublicShares, NonceResponse, Packet, SignatureType},
+    net::{
+        DkgEnd, DkgPrivateShares, DkgPublicShares, NonceResponse, Packet, SignatureShareResponse,
+        SignatureType,
+    },
     state_machine::{DkgFailure, OperationResult, PublicKeys, StateMachine},
     taproot::SchnorrProof,
     traits::Aggregator as AggregatorTrait,
@@ -134,7 +137,8 @@ pub enum Error {
     /// Missing key IDs for signer
     #[error("Missing key IDs for signer {0}")]
     MissingKeyIDsForSigner(u32),
-    /// Bad key IDs for signer
+    /// The signature shares of a signer are not for its own key IDs, or not for its own parties
+    /// in the order of its nonces.  The FIRE coordinator marks the signer as malicious.
     #[error("Bad key IDs for signer {0}")]
     BadKeyIDsForSigner(u32),
     /// DKG failure from signers, with a map of signer_id to reported errors and new malicious signer_ids
@@ -496,8 +500,16 @@ pub struct SavedState {
     /// Signers marked as malicious in a signing round, whose nonces the FIRE coordinator ignores.
     ///
     /// A signer is marked if a signing round times out waiting for its signature share, which also
-    /// happens to an honest signer that is slow or offline.  The coordinator never clears the
-    /// mark.  To let a signer sign again, remove it here and load the state.
+    /// happens to an honest signer that is slow or offline.  It is also marked if its signature
+    /// shares are not for its own key IDs and parties.  The coordinator never clears the mark.  To
+    /// let a signer sign again, remove it here and load the state.
+    ///
+    /// A signer whose share does not verify is named in `BadPartySigs` and is not marked.  Signers
+    /// make their shares for the signing set of the coordinator whose request they answer.  A
+    /// coordinator that follows another's round can have gathered another set, and then the shares
+    /// of honest signers don't verify for it, and its timeout can mark signers that were never
+    /// asked.  So act on the results of the coordinator that led the round.  An application that
+    /// knows this coordinator led it can add the signer named in `BadPartySigs` here itself.
     pub malicious_signer_ids: HashSet<u32>,
     /// set of malicious signers during dkg round
     pub malicious_dkg_signer_ids: HashSet<u32>,
@@ -594,6 +606,28 @@ fn private_shares_refusal<Aggregator: AggregatorTrait>(
         }
     }
     None
+}
+
+/// Whether the shares in a `SignatureShareResponse` are for the parties its signer sent nonces
+/// for, in that order.
+///
+/// The aggregator pairs shares with nonces by position and takes each party's ID from its share.
+/// One share under another ID would change what every share is checked against, and the aggregator
+/// would name honest parties.  The check uses only the signer's own two messages, so the shares of
+/// an honest signer pass it at every coordinator.
+fn shares_are_for_nonces<Aggregator: AggregatorTrait>(
+    nonce_response: Option<&NonceResponse>,
+    sig_share_response: &SignatureShareResponse,
+) -> bool {
+    let Some(nonce_response) = nonce_response else {
+        return false;
+    };
+    let party_ids = Aggregator::nonce_party_ids(nonce_response.signer_id, &nonce_response.key_ids);
+    sig_share_response
+        .signature_shares
+        .iter()
+        .map(|share| share.id)
+        .eq(party_ids)
 }
 
 /// The coordinator for the FROST algorithm
