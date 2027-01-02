@@ -8,6 +8,8 @@ Both state machines verify the signature on each incoming `Packet`, and do so by
 
 Verification needs the state machine to know two things: the signer public keys, via `public_keys`, and the active coordinator's public key, via `coordinator_public_key`. Without the latter, `process` and `process_message` return `Error::MissingCoordinatorPublicKey`; a packet whose signature does not check out returns `Error::InvalidPacketSignature`.
 
+Before the signature, and also with verification off, they check `Packet::version`. A packet made by a node with another `net::WIRE_VERSION` returns `Error::PacketVersion`, with nothing changed. All signers and coordinators of a group must use releases with the same `WIRE_VERSION`. This error proves nothing about the sender, so don't blame a signer for it. An application that sends packets in its own encoding must send `version` too and restore it on receipt.
+
 Set the flag to `false` if the calling application has already verified the packet, so the work is not done twice — an application running both state machines over the same packet stream would otherwise verify each packet twice. **If you disable verification, the application `must` verify packets itself before calling `process_message` on them.**
 
 This is what addresses the audit critical issues [CR-01](https://github.com/xoloki/wsts/issues/66) and [CR-02](https://github.com/xoloki/wsts/issues/67). Verification moved into the library in [#153](https://github.com/xoloki/wsts/pull/153); before that it was the application's responsibility in every case.

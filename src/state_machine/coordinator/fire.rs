@@ -14,7 +14,7 @@ use crate::{
         dkg_private_shares_digest, dkg_public_shares_digest, DkgBegin, DkgEnd, DkgEndBegin,
         DkgFailure, DkgPrivateBegin, DkgPrivateShares, DkgPrivateSharesDone, DkgPublicShares,
         DkgPublicSharesDone, DkgStatus, Message, NonceRequest, NonceResponse, Packet, Signable,
-        SignatureShareRequest, SignatureType,
+        SignatureShareRequest, SignatureType, WIRE_VERSION,
     },
     state_machine::{
         coordinator::{
@@ -266,6 +266,12 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
         &mut self,
         packet: &Packet,
     ) -> Result<(Option<Packet>, Option<OperationResult>), Error> {
+        if packet.version != WIRE_VERSION {
+            return Err(Error::PacketVersion {
+                received: packet.version,
+                expected: WIRE_VERSION,
+            });
+        }
         if self.config.verify_packet_sigs {
             let Some(coordinator_public_key) = self.coordinator_public_key else {
                 return Err(Error::MissingCoordinatorPublicKey);
@@ -595,6 +601,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             key_dkg_id: self.key.as_ref().map(|key| key.dkg_id),
         };
         let dkg_begin_packet = Packet {
+            version: WIRE_VERSION,
             sig: dkg_begin.sign(&self.config.message_private_key)?,
             msg: Message::DkgBegin(dkg_begin),
         };
@@ -624,6 +631,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             public_shares_digest: self.dkg_public_shares_digest,
         };
         let dkg_private_begin_msg = Packet {
+            version: WIRE_VERSION,
             sig: dkg_begin.sign(&self.config.message_private_key)?,
             msg: Message::DkgPrivateBegin(dkg_begin),
         };
@@ -652,6 +660,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             private_shares_digest: self.dkg_private_shares_digest,
         };
         let dkg_end_begin_msg = Packet {
+            version: WIRE_VERSION,
             sig: dkg_end_begin.sign(&self.config.message_private_key)?,
             msg: Message::DkgEndBegin(dkg_end_begin),
         };
@@ -771,6 +780,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             signer_ids,
         };
         let packet = Packet {
+            version: WIRE_VERSION,
             sig: msg.sign(&self.config.message_private_key)?,
             msg: Message::DkgPublicSharesDone(msg),
         };
@@ -903,6 +913,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             signer_ids,
         };
         let packet = Packet {
+            version: WIRE_VERSION,
             sig: msg.sign(&self.config.message_private_key)?,
             msg: Message::DkgPrivateSharesDone(msg),
         };
@@ -1235,6 +1246,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             signature_type,
         };
         let nonce_request_msg = Packet {
+            version: WIRE_VERSION,
             sig: nonce_request.sign(&self.config.message_private_key)?,
             msg: Message::NonceRequest(nonce_request),
         };
@@ -1423,6 +1435,7 @@ impl<Aggregator: AggregatorTrait> Coordinator<Aggregator> {
             signature_type,
         };
         let sig_share_request_msg = Packet {
+            version: WIRE_VERSION,
             sig: sig_share_request.sign(&self.config.message_private_key)?,
             msg: Message::SignatureShareRequest(sig_share_request),
         };
@@ -2227,21 +2240,21 @@ pub mod test {
         curve::{point::Point, scalar::Scalar},
         net::{
             DkgBegin, DkgFailure, DkgPrivateShares, DkgPublicShares, Message, NonceRequest, Packet,
-            SignatureShareResponse, SignatureType,
+            SignatureShareResponse, SignatureType, WIRE_VERSION,
         },
         schnorr::{self, ID},
         state_machine::{
             coordinator::{
                 fire::Coordinator as FireCoordinator,
                 test::{
-                    bad_message_private_key, bad_signature_share_request, btc_sign_verify,
-                    check_signature_shares, coordinator_state_machine, empty_private_shares,
-                    empty_public_shares, end_begin_digest_mismatch, equal_after_save_load,
-                    equivocating_private_shares, equivocating_public_shares, feedback_messages,
-                    feedback_mutated_messages, gen_nonces, invalid_nonce, new_coordinator,
-                    private_begin_digest_mismatch, run_dkg, run_dkg_sign, setup,
-                    sign_request_with_wrong_key_ids, start_dkg_round, start_signing_round,
-                    verify_packet_sigs,
+                    another_version_is_refused, bad_message_private_key,
+                    bad_signature_share_request, btc_sign_verify, check_signature_shares,
+                    coordinator_state_machine, empty_private_shares, empty_public_shares,
+                    end_begin_digest_mismatch, equal_after_save_load, equivocating_private_shares,
+                    equivocating_public_shares, feedback_messages, feedback_mutated_messages,
+                    gen_nonces, invalid_nonce, new_coordinator, private_begin_digest_mismatch,
+                    run_dkg, run_dkg_sign, setup, sign_request_with_wrong_key_ids, start_dkg_round,
+                    start_signing_round, verify_packet_sigs,
                 },
                 Config, Coordinator as CoordinatorTrait, State,
             },
@@ -2462,6 +2475,7 @@ pub mod test {
             kex_proof: kex_proof.clone(),
         };
         let packet = Packet {
+            version: WIRE_VERSION,
             msg: Message::DkgPublicShares(public_shares.clone()),
             sig: Default::default(),
         };
@@ -2484,6 +2498,7 @@ pub mod test {
             kex_proof: kex_proof.clone(),
         };
         let dup_packet = Packet {
+            version: WIRE_VERSION,
             msg: Message::DkgPublicShares(dup_public_shares.clone()),
             sig: Default::default(),
         };
@@ -2553,6 +2568,7 @@ pub mod test {
             shares: vec![(party_id, HashMap::new())],
         };
         let packet = Packet {
+            version: WIRE_VERSION,
             msg: Message::DkgPrivateShares(private_share.clone()),
             sig: Default::default(),
         };
@@ -2573,6 +2589,7 @@ pub mod test {
             shares: vec![(party_id, HashMap::new())],
         };
         let packet = Packet {
+            version: WIRE_VERSION,
             msg: Message::DkgPrivateShares(dup_private_share.clone()),
             sig: Default::default(),
         };
@@ -2631,6 +2648,7 @@ pub mod test {
             message: message.clone(),
         };
         let packet = Packet {
+            version: WIRE_VERSION,
             msg: Message::NonceResponse(nonce_response.clone()),
             sig: Default::default(),
         };
@@ -2651,6 +2669,7 @@ pub mod test {
             message: message.clone(),
         };
         let packet = Packet {
+            version: WIRE_VERSION,
             msg: Message::NonceResponse(dup_nonce_response.clone()),
             sig: Default::default(),
         };
@@ -2708,6 +2727,7 @@ pub mod test {
             signature_shares: vec![signature_share.clone()],
         };
         let packet = Packet {
+            version: WIRE_VERSION,
             msg: Message::SignatureShareResponse(sig_share_response.clone()),
             sig: Default::default(),
         };
@@ -2750,6 +2770,7 @@ pub mod test {
             signature_shares: vec![dup_signature_share.clone()],
         };
         let packet = Packet {
+            version: WIRE_VERSION,
             msg: Message::SignatureShareResponse(dup_sig_share_response.clone()),
             sig: Default::default(),
         };
@@ -3507,6 +3528,7 @@ pub mod test {
                             .collect();
 
                         Packet {
+                            version: WIRE_VERSION,
                             msg: Message::DkgPrivateShares(DkgPrivateShares {
                                 dkg_id: shares.dkg_id,
                                 signer_id: shares.signer_id,
@@ -3617,6 +3639,7 @@ pub mod test {
                             })
                             .collect();
                         Packet {
+                            version: WIRE_VERSION,
                             msg: Message::DkgPublicShares(DkgPublicShares {
                                 dkg_id: shares.dkg_id,
                                 signer_id: shares.signer_id,
@@ -4387,6 +4410,7 @@ pub mod test {
             // Attempt to start an old DKG round
             let (packets, results) = coordinator
                 .process(&Packet {
+                    version: WIRE_VERSION,
                     sig: vec![],
                     msg: Message::DkgBegin(DkgBegin {
                         dkg_id: old_id,
@@ -4402,6 +4426,7 @@ pub mod test {
             // Attempt to start the same DKG round
             let (packets, results) = coordinator
                 .process(&Packet {
+                    version: WIRE_VERSION,
                     sig: vec![],
                     msg: Message::DkgBegin(DkgBegin {
                         dkg_id: id,
@@ -4417,6 +4442,7 @@ pub mod test {
             // Attempt to start an old Sign round
             let (packets, results) = coordinator
                 .process(&Packet {
+                    version: WIRE_VERSION,
                     sig: vec![],
                     msg: Message::NonceRequest(NonceRequest {
                         dkg_id: key_dkg_id,
@@ -4435,6 +4461,7 @@ pub mod test {
             // Attempt to start the same Sign round
             let (packets, results) = coordinator
                 .process(&Packet {
+                    version: WIRE_VERSION,
                     sig: vec![],
                     msg: Message::NonceRequest(NonceRequest {
                         dkg_id: key_dkg_id,
@@ -4777,6 +4804,17 @@ pub mod test {
 
     #[test]
     #[cfg(feature = "with_v1")]
+    fn another_version_is_refused_v1() {
+        another_version_is_refused::<FireCoordinator<v1::Aggregator>, v1::Signer>();
+    }
+
+    #[test]
+    fn another_version_is_refused_v2() {
+        another_version_is_refused::<FireCoordinator<v2::Aggregator>, v2::Signer>();
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
     fn btc_sign_verify_v1() {
         btc_sign_verify::<FireCoordinator<v1::Aggregator>, v1::Signer>(5, 2);
     }
@@ -4795,6 +4833,23 @@ pub mod test {
     #[test]
     fn equivocating_public_shares_v2() {
         equivocating_public_shares::<FireCoordinator<v2::Aggregator>, v2::Signer>(4, 2);
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn equivocating_public_shares_to_coordinator_v1() {
+        crate::state_machine::coordinator::test::equivocating_public_shares_to_coordinator::<
+            FireCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >(4, 2);
+    }
+
+    #[test]
+    fn equivocating_public_shares_to_coordinator_v2() {
+        crate::state_machine::coordinator::test::equivocating_public_shares_to_coordinator::<
+            FireCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >(4, 2);
     }
 
     #[test]

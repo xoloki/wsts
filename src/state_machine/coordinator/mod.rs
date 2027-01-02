@@ -162,6 +162,15 @@ pub enum Error {
     #[error("A packet had an invalid signature")]
     /// A packet had an invalid signature
     InvalidPacketSignature,
+    #[error("A packet had version {received}, expected {expected}")]
+    /// A packet was made by a node with another [`crate::net::WIRE_VERSION`].  This is checked
+    /// before the signature, so it proves nothing about the sender.
+    PacketVersion {
+        /// The version in the packet, `0` if it had none
+        received: u32,
+        /// The version of this node
+        expected: u32,
+    },
     #[error("No public shares for signer {0}")]
     /// No public shares for the signer who sent private shares
     NoPublicSharesForSigner(u32),
@@ -610,7 +619,7 @@ pub mod test {
         errors::AggregatorError,
         net::{
             DkgBegin, DkgFailure, DkgStatus, Message, NonceRequest, Packet, Signable,
-            SignatureShareRequest, SignatureShareResponse, SignatureType,
+            SignatureShareRequest, SignatureShareResponse, SignatureType, WIRE_VERSION,
         },
         schnorr::{self, ID},
         state_machine::{
@@ -1176,6 +1185,7 @@ pub mod test {
                             &mut rng,
                         );
                         Packet {
+                            version: WIRE_VERSION,
                             sig: packet.sig.clone(),
                             msg: Message::DkgPublicShares(shares),
                         }
@@ -1603,6 +1613,55 @@ pub mod test {
         assert!(matches!(result, Err(Error::PacketSigning(_))), "{result:?}");
     }
 
+    /// A packet from another version is refused with its own error, before anything changes,
+    /// whether or not signatures are checked
+    pub fn another_version_is_refused<Coordinator: CoordinatorTrait, SignerType: SignerTrait>() {
+        let mut rng = OsRng;
+        for verify in [false, true] {
+            let (mut coordinators, mut signers) = if verify {
+                setup_verifying::<Coordinator, SignerType>(5, 1)
+            } else {
+                setup::<Coordinator, SignerType>(5, 1)
+            };
+            let packet = coordinators[0].start_dkg_round(None).unwrap();
+            let coordinator = &mut coordinators[1];
+            let signer = &mut signers[0];
+
+            // No coordinator public key is set yet, so with `verify` anything that got past the
+            // version would be `MissingCoordinatorPublicKey`
+            for version in [0, WIRE_VERSION - 1, WIRE_VERSION + 1, u32::MAX] {
+                let packet = Packet {
+                    version,
+                    ..packet.clone()
+                };
+
+                let before = coordinator.clone();
+                let result = coordinator.process(&packet);
+                assert!(
+                    matches!(result, Err(Error::PacketVersion { received, expected: WIRE_VERSION }) if received == version),
+                    "{result:?}"
+                );
+                assert_eq!(*coordinator, before);
+
+                let before = signer.clone();
+                let result = signer.process(&packet, &mut rng);
+                assert!(
+                    matches!(result, Err(SignerError::PacketVersion { received, expected: WIRE_VERSION }) if received == version),
+                    "{result:?}"
+                );
+                assert_eq!(*signer, before);
+            }
+
+            // The same packet with the right version starts the round
+            let public_key = coordinator.get_config().public_keys.signers[&0];
+            coordinator.set_coordinator_public_key(Some(public_key));
+            signer.coordinator_public_key = Some(public_key);
+            coordinator.process(&packet).unwrap();
+            assert_eq!(coordinator.get_state(), State::DkgPublicGather);
+            assert!(!signer.process(&packet, &mut rng).unwrap().is_empty());
+        }
+    }
+
     pub fn verify_removed_coordinator_key_on_signers<
         Coordinator: CoordinatorTrait,
         SignerType: SignerTrait,
@@ -1922,6 +1981,7 @@ pub mod test {
                             })
                             .collect();
                         Packet {
+                            version: WIRE_VERSION,
                             msg: Message::SignatureShareResponse(SignatureShareResponse {
                                 dkg_id: response.dkg_id,
                                 sign_id: response.sign_id,
@@ -2388,6 +2448,7 @@ pub mod test {
                             },
                         };
                         Packet {
+                            version: WIRE_VERSION,
                             msg: Message::DkgPublicShares(public_shares),
                             sig: vec![],
                         }
@@ -2633,6 +2694,7 @@ pub mod test {
                             shares: vec![],
                         };
                         Packet {
+                            version: WIRE_VERSION,
                             msg: Message::DkgPrivateShares(private_shares),
                             sig: vec![],
                         }
@@ -2886,6 +2948,126 @@ pub mod test {
             );
         };
         assert_eq!(signer_ids, &vec![signers[victim].signer_id]);
+        assert_eq!(coordinators[0].get_state(), State::Idle);
+    }
+
+    /// A signer that sends one valid `DkgPublicShares` to the coordinator and a different valid
+    /// one to every signer must make the round abort before any private shares are sent.
+    ///
+    /// This is the other shape of `equivocating_public_shares`.  There one signer's view differs
+    /// from the coordinator's.  Here the coordinator's view differs from every honest signer's.
+    /// The equivocator acknowledges what it sent the coordinator, so its own digest matches, and
+    /// the mismatch names every honest signer: it says whose view differs from the coordinator's,
+    /// not who sent two messages.
+    pub fn equivocating_public_shares_to_coordinator<
+        Coordinator: CoordinatorTrait,
+        SignerType: SignerTrait,
+    >(
+        num_signers: u32,
+        keys_per_signer: u32,
+    ) {
+        let (mut coordinators, mut signers) =
+            setup::<Coordinator, SignerType>(num_signers, keys_per_signer);
+        let mut rng = OsRng;
+        let equivocator = 0usize;
+
+        let dkg_begin = coordinators[0].start_dkg_round(None).unwrap();
+
+        // A second instance of the equivocating signer produces a different, independently valid
+        // set of public shares for the same round.  It stands for what the equivocator tells the
+        // coordinator.
+        let mut equivocator_twin = signers[equivocator].clone();
+        let alternate = equivocator_twin
+            .process_inbound_messages(std::slice::from_ref(&dkg_begin), &mut rng)
+            .unwrap();
+        assert_eq!(alternate.len(), 1);
+
+        let mut public_shares = vec![];
+        for signer in signers.iter_mut() {
+            public_shares.extend(
+                signer
+                    .process_inbound_messages(std::slice::from_ref(&dkg_begin), &mut rng)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(public_shares.len(), signers.len());
+        assert_ne!(public_shares[equivocator].msg, alternate[0].msg);
+
+        // Every signer sees the equivocator's first message
+        for signer in signers.iter_mut() {
+            let outbound = signer
+                .process_inbound_messages(&public_shares, &mut rng)
+                .unwrap();
+            assert!(outbound.is_empty());
+        }
+
+        // The coordinator sees the second, and so does the equivocator's twin
+        let coordinator_view: Vec<Packet> = public_shares
+            .iter()
+            .enumerate()
+            .map(|(j, packet)| {
+                if j == equivocator {
+                    alternate[0].clone()
+                } else {
+                    packet.clone()
+                }
+            })
+            .collect();
+        let outbound = equivocator_twin
+            .process_inbound_messages(&coordinator_view, &mut rng)
+            .unwrap();
+        assert!(outbound.is_empty());
+
+        let mut done = None;
+        for packet in &coordinator_view {
+            let (outbound, result) = coordinators[0].process(packet).unwrap();
+            assert!(result.is_none());
+            if outbound.is_some() {
+                done = outbound;
+            }
+        }
+        let done = done.expect("coordinator should send DkgPublicSharesDone");
+        assert!(matches!(done.msg, Message::DkgPublicSharesDone(_)));
+
+        // The honest signers acknowledge what they saw, the equivocator what it sent the
+        // coordinator
+        let mut acks = vec![];
+        for (i, signer) in signers.iter_mut().enumerate() {
+            let signer = if i == equivocator {
+                &mut equivocator_twin
+            } else {
+                signer
+            };
+            acks.extend(
+                signer
+                    .process_inbound_messages(std::slice::from_ref(&done), &mut rng)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(acks.len(), signers.len());
+
+        let mut results = vec![];
+        for ack in &acks {
+            let (outbound, result) = coordinators[0].process(ack).unwrap();
+            assert!(outbound.is_none(), "no DkgPrivateBegin may be sent");
+            results.extend(result);
+        }
+        assert_eq!(results.len(), 1);
+        let OperationResult::DkgError(DkgError::DkgPublicSharesMismatch(signer_ids)) = &results[0]
+        else {
+            panic!(
+                "Expected DkgError::DkgPublicSharesMismatch, got {:?}",
+                results[0]
+            );
+        };
+        let mut honest: Vec<u32> = signers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != equivocator)
+            .map(|(_, signer)| signer.signer_id)
+            .collect();
+        honest.sort_unstable();
+        assert_eq!(signer_ids, &honest);
         assert_eq!(coordinators[0].get_state(), State::Idle);
     }
 
@@ -3877,6 +4059,7 @@ pub mod test {
             change(&mut other, new_key.dkg_id);
             let msg = Message::SignatureShareRequest(other);
             Packet {
+                version: WIRE_VERSION,
                 sig: msg.sign(&private_key).unwrap(),
                 msg,
             }
@@ -3909,6 +4092,7 @@ pub mod test {
         let key_dkg_id = coordinators[0].get_key().unwrap().dkg_id;
         let private_key = coordinators[0].get_config().message_private_key;
         let packet = |msg: Message| Packet {
+            version: WIRE_VERSION,
             sig: msg.sign(&private_key).unwrap(),
             msg,
         };
@@ -4222,6 +4406,7 @@ pub mod test {
                 signature_type: SignatureType::Frost,
             });
             Packet {
+                version: WIRE_VERSION,
                 sig: msg.sign(&private_key).unwrap(),
                 msg,
             }
@@ -4409,6 +4594,7 @@ pub mod test {
         // a DkgBegin that is not above the key's round is ignored
         for dkg_id in [1, key.dkg_id] {
             let old_start = Packet {
+                version: WIRE_VERSION,
                 sig: vec![],
                 msg: Message::DkgBegin(DkgBegin {
                     dkg_id,
@@ -4611,6 +4797,7 @@ pub mod test {
                 change(&mut other);
                 let (out, result) = coordinator
                     .process(&Packet {
+                        version: WIRE_VERSION,
                         sig: vec![],
                         msg: Message::SignatureShareResponse(other),
                     })

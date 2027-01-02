@@ -104,6 +104,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcs"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f031388db1c98dd600369df49a355e96925faf251f0aa341f238a87e9a88f1c"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "bech32"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1911,6 +1920,7 @@ name = "wsts"
 version = "16.0.0"
 dependencies = [
  "aes-gcm",
+ "bcs",
  "bitcoin",
  "bitcoinconsensus",
  "bs58 0.5.1",
@@ -1925,6 +1935,7 @@ dependencies = [
  "rand_chacha",
  "rand_core",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror",
  "tracing",

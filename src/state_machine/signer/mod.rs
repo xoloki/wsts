@@ -23,7 +23,7 @@ use crate::{
         DkgEndBegin, DkgFailure, DkgPrivateBegin, DkgPrivateShares, DkgPrivateSharesDone,
         DkgPrivateSharesDoneAck, DkgPublicShares, DkgPublicSharesDone, DkgPublicSharesDoneAck,
         DkgStatus, Message, NonceRequest, NonceResponse, Packet, SignatureShareRequest,
-        SignatureShareResponse, SignatureType,
+        SignatureShareResponse, SignatureType, WIRE_VERSION,
     },
     state_machine::{PublicKeys, SignRound, StateMachine},
     traits::{Signer as SignerTrait, SignerState as SignerSavedState},
@@ -107,6 +107,15 @@ pub enum Error {
     #[error("A packet had an invalid signature")]
     /// A packet had an invalid signature
     InvalidPacketSignature,
+    #[error("A packet had version {received}, expected {expected}")]
+    /// A packet was made by a node with another [`crate::net::WIRE_VERSION`].  This is checked
+    /// before the signature, so it proves nothing about the sender.
+    PacketVersion {
+        /// The version in the packet, `0` if it had none
+        received: u32,
+        /// The version of this node
+        expected: u32,
+    },
     #[error("A curve point error {0}")]
     /// A curve point error
     Point(#[from] PointError),
@@ -640,6 +649,8 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
     }
 
     /// Process the slice of packets
+    ///
+    /// For tests.  It stops at the first error and drops the replies already made.
     #[cfg(any(test, feature = "testing"))]
     pub fn process_inbound_messages<R: RngCore + CryptoRng>(
         &mut self,
@@ -651,6 +662,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             let outbounds = self.process(packet, rng)?;
             for out in outbounds {
                 let msg = Packet {
+                    version: WIRE_VERSION,
                     sig: out
                         .sign(&self.network_private_key)
                         .expect("Failed to sign message"),
@@ -671,6 +683,12 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         packet: &Packet,
         rng: &mut R,
     ) -> Result<Vec<Message>, Error> {
+        if packet.version != WIRE_VERSION {
+            return Err(Error::PacketVersion {
+                received: packet.version,
+                expected: WIRE_VERSION,
+            });
+        }
         if self.verify_packet_sigs {
             let Some(coordinator_public_key) = self.coordinator_public_key else {
                 return Err(Error::MissingCoordinatorPublicKey);
@@ -1895,7 +1913,7 @@ pub mod test {
         curve::{ecdsa, scalar::Scalar},
         net::{
             DkgBegin, DkgEndBegin, DkgPrivateBegin, DkgPrivateSharesDone, DkgPublicShares,
-            DkgPublicSharesDone, DkgStatus, Message,
+            DkgPublicSharesDone, DkgStatus, Message, WIRE_VERSION,
         },
         schnorr::ID,
         state_machine::{
@@ -2557,6 +2575,7 @@ pub mod test {
             key_dkg_id: None,
         });
         let dkg_begin_packet = Packet {
+            version: WIRE_VERSION,
             msg: dkg_begin,
             sig: vec![],
         };
@@ -2564,6 +2583,7 @@ pub mod test {
             .process(&dkg_begin_packet, &mut rng)
             .expect("failed to process DkgBegin");
         let dkg_public_shares_packet = Packet {
+            version: WIRE_VERSION,
             msg: dkg_public_shares[0].clone(),
             sig: vec![],
         };
@@ -2576,6 +2596,7 @@ pub mod test {
             signer_ids: vec![0],
         });
         let dkg_public_shares_done_packet = Packet {
+            version: WIRE_VERSION,
             msg: dkg_public_shares_done,
             sig: vec![],
         };
@@ -2589,6 +2610,7 @@ pub mod test {
             public_shares_digest: dkg_public_shares_digest(1, &signer.dkg_public_shares),
         });
         let dkg_private_begin_packet = Packet {
+            version: WIRE_VERSION,
             msg: dkg_private_begin,
             sig: vec![],
         };
@@ -2596,6 +2618,7 @@ pub mod test {
             .process(&dkg_private_begin_packet, &mut rng)
             .expect("failed to process DkgPrivateBegin");
         let dkg_private_shares_packet = Packet {
+            version: WIRE_VERSION,
             msg: dkg_private_shares[0].clone(),
             sig: vec![],
         };
@@ -2608,6 +2631,7 @@ pub mod test {
             signer_ids: vec![0],
         });
         let dkg_private_shares_done_packet = Packet {
+            version: WIRE_VERSION,
             msg: dkg_private_shares_done,
             sig: vec![],
         };
