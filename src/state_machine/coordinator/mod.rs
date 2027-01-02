@@ -4333,6 +4333,39 @@ pub mod test {
         })
     }
 
+    /// The `DkgEndBegin` of an earlier round, delivered to every signer just before that of the
+    /// round in progress, is ignored: the round completes and its key signs
+    pub fn old_dkg_end_begin_does_not_end_a_later_round<
+        Coordinator: CoordinatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        let (mut coordinators, mut signers) = setup::<Coordinator, SignerType>(4, 2);
+        let mut first_end_begin: Option<Packet> = None;
+        for _ in 0..2 {
+            let mut pending = vec![coordinators[0].start_dkg_round(None).unwrap()];
+            let mut results = vec![];
+            while !pending.is_empty() && results.is_empty() {
+                let is_end_begin = |packet: &&Packet| matches!(packet.msg, Message::DkgEndBegin(_));
+                if let Some(end_begin) = pending.iter().find(is_end_begin) {
+                    if let Some(old) = &first_end_begin {
+                        let before = signers.clone();
+                        assert!(ask_signers(&mut signers, old).is_empty());
+                        assert!(signers == before);
+                    } else {
+                        first_end_begin = Some(end_begin.clone());
+                    }
+                }
+                (pending, results) = feedback_messages(&mut coordinators, &mut signers, &pending);
+            }
+            assert!(
+                matches!(results.as_slice(), [OperationResult::Dkg(_)]),
+                "{results:?}"
+            );
+        }
+        assert!(first_end_begin.is_some());
+        run_sign(&mut coordinators, &mut signers, MSG, SignatureType::Frost);
+    }
+
     /// Send `request` to every signer and return their replies
     fn ask_signers<SignerType: SignerTrait>(
         signers: &mut [Signer<SignerType>],

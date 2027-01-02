@@ -801,8 +801,12 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             // DKG end phase: by the time we reach DkgPrivateSharesDoneAck we have all
             // public and private shares, so DkgEndBegin directly triggers dkg_ended
             (State::DkgPrivateSharesDoneAck, Message::DkgEndBegin(msg)) => {
-                let mut out = self.dkg_end_begin(msg)?;
-                out.push(self.dkg_ended(rng)?);
+                // A `DkgEndBegin` that is not for this round, for example an old one sent again,
+                // is ignored like any other message that is not for it: the round goes on
+                if !self.accept_dkg_end_begin(msg) {
+                    return Ok(vec![]);
+                }
+                let out = vec![self.dkg_ended(rng)?];
                 // The round is over for this signer whatever it reported.  A new key is in
                 // `signer` by now, and nothing else of the round is needed again.
                 self.leave_dkg_round(rng)?;
@@ -1636,6 +1640,13 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
 
     /// handle incoming DkgEndBegin
     pub fn dkg_end_begin(&mut self, dkg_end_begin: &DkgEndBegin) -> Result<Vec<Message>, Error> {
+        self.accept_dkg_end_begin(dkg_end_begin);
+        Ok(vec![])
+    }
+
+    /// Record the `DkgEndBegin` of the round in progress, and say whether it was that.  One for
+    /// another round, or one that names an unknown signer, is ignored and changes nothing.
+    fn accept_dkg_end_begin(&mut self, dkg_end_begin: &DkgEndBegin) -> bool {
         if dkg_end_begin.dkg_id != self.dkg_id {
             warn!(
                 signer_id = %self.signer_id,
@@ -1643,7 +1654,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
                 expected = %self.dkg_id,
                 "DkgEndBegin dkg_id mismatch"
             );
-            return Ok(vec![]);
+            return false;
         }
         // Reject any unknown signer IDs
         let unknown_ids: Vec<u32> = dkg_end_begin
@@ -1658,7 +1669,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
                 ?unknown_ids,
                 "DkgEndBegin contains unknown signer_ids"
             );
-            return Ok(vec![]);
+            return false;
         }
         let num_keys: u32 = dkg_end_begin
             .signer_ids
@@ -1674,8 +1685,6 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
                 "DkgEndBegin below dkg_threshold"
             );
         }
-        let msgs = vec![];
-
         self.dkg_end_begin_msg = Some(dkg_end_begin.clone());
 
         info!(
@@ -1684,7 +1693,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             "received DkgEndBegin"
         );
 
-        Ok(msgs)
+        true
     }
 
     /// handle incoming DkgPublicShares
@@ -3064,5 +3073,108 @@ pub mod test {
         }
         // the last round left it with two keys, and neither has a polynomial
         assert_eq!(signer.held_key_dkg_ids(), [7, 1]);
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn dkg_end_begin_not_for_this_round_is_ignored_v1() {
+        dkg_end_begin_not_for_this_round_is_ignored::<v1::Signer>();
+    }
+
+    #[test]
+    fn dkg_end_begin_not_for_this_round_is_ignored_v2() {
+        dkg_end_begin_not_for_this_round_is_ignored::<v2::Signer>();
+    }
+
+    /// A signer that is waiting for the `DkgEndBegin` of its round ignores one for an earlier or a
+    /// later round, and one that names an unknown signer: it sends nothing, changes nothing and
+    /// stays in the round, which then completes with the proper message
+    fn dkg_end_begin_not_for_this_round_is_ignored<SignerType: SignerTrait>() {
+        let mut rng = OsRng;
+        let private_key = Scalar::random(&mut rng);
+        let public_key = ecdsa::PublicKey::new(&private_key).unwrap();
+        let mut public_keys: PublicKeys = Default::default();
+        public_keys.signers.insert(0, public_key);
+        public_keys.key_ids.insert(1, public_key);
+        public_keys.signer_key_ids.insert(0, HashSet::from([1]));
+        let mut signer =
+            Signer::<SignerType>::new(1, 1, 1, 1, 0, vec![1], private_key, public_keys, &mut rng)
+                .unwrap();
+        signer.verify_packet_sigs = false;
+        let packet = |msg: Message| Packet {
+            version: WIRE_VERSION,
+            msg,
+            sig: vec![],
+        };
+
+        let mut first_end_begin = None;
+        for dkg_id in [1u64, 2] {
+            let begin = packet(Message::DkgBegin(DkgBegin {
+                dkg_id,
+                key_dkg_id: signer.key_dkg_id,
+            }));
+            let public_shares = signer.process(&begin, &mut rng).unwrap().remove(0);
+            signer.process(&packet(public_shares), &mut rng).unwrap();
+            let done = Message::DkgPublicSharesDone(DkgPublicSharesDone {
+                dkg_id,
+                signer_ids: vec![0],
+            });
+            signer.process(&packet(done), &mut rng).unwrap();
+            let private_begin = Message::DkgPrivateBegin(DkgPrivateBegin {
+                dkg_id,
+                signer_ids: vec![0],
+                key_ids: vec![],
+                public_shares_digest: dkg_public_shares_digest(dkg_id, &signer.dkg_public_shares),
+            });
+            let private_shares = signer
+                .process(&packet(private_begin), &mut rng)
+                .unwrap()
+                .remove(0);
+            signer.process(&packet(private_shares), &mut rng).unwrap();
+            let done = Message::DkgPrivateSharesDone(DkgPrivateSharesDone {
+                dkg_id,
+                signer_ids: vec![0],
+            });
+            signer.process(&packet(done), &mut rng).unwrap();
+            assert_eq!(signer.state, SignerState::DkgPrivateSharesDoneAck);
+
+            let end_begin = DkgEndBegin {
+                dkg_id,
+                signer_ids: vec![0],
+                key_ids: vec![],
+                private_shares_digest: dkg_private_shares_digest(
+                    dkg_id,
+                    &signer.dkg_private_shares,
+                ),
+            };
+            if let Some(old) = &first_end_begin {
+                let later = DkgEndBegin {
+                    dkg_id: dkg_id + 1,
+                    ..end_begin.clone()
+                };
+                let unknown_signer = DkgEndBegin {
+                    signer_ids: vec![0, 7],
+                    ..end_begin.clone()
+                };
+                for ignored in [old, &later, &unknown_signer] {
+                    let before = signer.clone();
+                    let out = signer
+                        .process(&packet(Message::DkgEndBegin(ignored.clone())), &mut rng)
+                        .unwrap();
+                    assert!(out.is_empty(), "{ignored:?}: {out:?}");
+                    assert!(signer == before, "{ignored:?}");
+                }
+            }
+            let out = signer
+                .process(&packet(Message::DkgEndBegin(end_begin.clone())), &mut rng)
+                .unwrap();
+            assert!(
+                matches!(out.as_slice(), [Message::DkgEnd(end)] if end.dkg_id == dkg_id && matches!(end.status, DkgStatus::Success)),
+                "{out:?}"
+            );
+            assert_eq!(signer.key_dkg_id, Some(dkg_id));
+            assert_eq!(signer.state, SignerState::Idle);
+            first_end_begin.get_or_insert(end_begin);
+        }
     }
 }

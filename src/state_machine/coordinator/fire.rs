@@ -5692,4 +5692,21 @@ pub mod test {
             v2::Signer,
         >();
     }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn old_dkg_end_begin_does_not_end_a_later_round_v1() {
+        crate::state_machine::coordinator::test::old_dkg_end_begin_does_not_end_a_later_round::<
+            FireCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn old_dkg_end_begin_does_not_end_a_later_round_v2() {
+        crate::state_machine::coordinator::test::old_dkg_end_begin_does_not_end_a_later_round::<
+            FireCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
 }
