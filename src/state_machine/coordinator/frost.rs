@@ -3319,4 +3319,21 @@ pub mod test {
             assert_eq!(coordinator.save(), before, "{name}");
         }
     }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn finished_round_leaves_signers_nothing_v1() {
+        crate::state_machine::coordinator::test::finished_round_leaves_signers_nothing::<
+            FrostCoordinator<v1::Aggregator>,
+            v1::Signer,
+        >();
+    }
+
+    #[test]
+    fn finished_round_leaves_signers_nothing_v2() {
+        crate::state_machine::coordinator::test::finished_round_leaves_signers_nothing::<
+            FrostCoordinator<v2::Aggregator>,
+            v2::Signer,
+        >();
+    }
 }

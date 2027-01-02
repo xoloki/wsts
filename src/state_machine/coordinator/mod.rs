@@ -1391,11 +1391,6 @@ pub mod test {
             assert_eq!(coordinator.get_state(), State::Idle);
         }
 
-        // clear the polynomials before persisting
-        for signer in &mut signers {
-            signer.signer.clear_polys();
-        }
-
         // persist the state machines before continuing
         let new_coordinators = coordinators
             .iter()
@@ -1763,11 +1758,6 @@ pub mod test {
                 }
             }
             _ => panic!("Expected Dkg Operation result"),
-        }
-
-        // clear the polynomials before persisting
-        for signer in &mut signers {
-            signer.signer.clear_polys();
         }
 
         let msg = "It was many and many a year ago, in a kingdom by the sea"
@@ -4811,5 +4801,41 @@ pub mod test {
             matches!(results.as_slice(), [OperationResult::Sign(_)]),
             "{results:?}"
         );
+    }
+
+    /// Signers keep nothing of a DKG round they have left, through full rounds on every kind of
+    /// coordinator: after a first key, after a second, and after a round that only the signers
+    /// complete, which leaves them with two keys.  The key still signs each time.
+    pub fn finished_round_leaves_signers_nothing<
+        Coordinator: CoordinatorTrait,
+        SignerType: SignerTrait,
+    >() {
+        fn check<SignerType: SignerTrait>(signers: &[Signer<SignerType>], when: &str) {
+            for signer in signers {
+                assert_eq!(signer.state, SignerState::Idle, "{when}");
+                let restored = Signer::<SignerType>::load(&signer.save()).unwrap();
+                for signer in [signer, &restored] {
+                    assert_eq!(signer.dkg_round_leftovers(), Vec::<&str>::new(), "{when}");
+                    assert!(signer.decrypted_shares.is_empty(), "{when}");
+                    assert!(signer.decryption_keys.is_empty(), "{when}");
+                }
+            }
+        }
+
+        let (mut coordinators, mut signers) = run_dkg::<Coordinator, SignerType>(4, 2);
+        check(&signers, "after the first round");
+        run_sign(&mut coordinators, &mut signers, MSG, SignatureType::Frost);
+
+        rekey(&mut coordinators, &mut signers);
+        check(&signers, "after a second round");
+        run_sign(&mut coordinators, &mut signers, MSG, SignatureType::Frost);
+
+        rekey_losing_a_dkg_end(&mut coordinators, &mut signers);
+        for signer in &signers {
+            assert_eq!(signer.held_key_dkg_ids().len(), 2);
+        }
+        check(&signers, "with two keys");
+        coordinators.iter_mut().for_each(|c| c.reset());
+        run_sign(&mut coordinators, &mut signers, MSG, SignatureType::Frost);
     }
 }

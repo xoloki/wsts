@@ -151,6 +151,14 @@ pub enum Error {
 /// state.  If it cannot guarantee that for a state in [`State::SignGather`], it can set `state` to
 /// [`State::Idle`] before loading it.  The loaded signer then ignores the signature share request
 /// of the round in progress and makes a new nonce at the next `NonceRequest`.
+///
+/// # A state saved during a DKG round holds that round's secrets
+///
+/// While a signer is in a DKG round, its state holds its private polynomials, the private shares
+/// it has received and decrypted, and the key exchange key of the round.  The signer drops all of
+/// them when it leaves the round, whether the round completed, failed or was abandoned.  So a
+/// state saved when the signer is in no round holds none of them, and a state saved during a
+/// round should be replaced by a later one and not kept.
 #[derive(Clone)]
 pub struct SavedState {
     /// current DKG round ID
@@ -541,32 +549,91 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         }
     }
 
-    /// Reset internal state for DKG round `dkg_id`: round and signing state are cleared, and the
-    /// held key, if any, is kept
+    /// Reset internal state for DKG round `dkg_id`: round and signing state are cleared, new
+    /// polynomials are made for the round, and the held key, if any, is kept
     pub fn reset<T: RngCore + CryptoRng>(&mut self, dkg_id: u64, rng: &mut T) {
         self.dkg_id = dkg_id;
         self.clear_dkg_round(rng);
+        self.signer.reset_polys(rng);
         self.public_nonces.clear();
         self.nonce_round = None;
         self.state = State::Idle;
     }
 
-    /// Clear everything a DKG round accumulates.  The held key is not round state and is
-    /// untouched.
+    /// Drop everything a DKG round accumulates, its secrets included: the private polynomials,
+    /// the private shares received and the keys that decrypted them, and the key exchange key.
+    /// The held key is not round state and is untouched.
+    ///
+    /// It is dropped as soon as the signer leaves a round, whether the round completed, failed or
+    /// was abandoned, and not only when the next one begins.  So a signer that is in no DKG round
+    /// holds none of it.  The one exception is harmless: a new signer has a polynomial that no
+    /// round has used, and the first round replaces it.
     fn clear_dkg_round<T: RngCore + CryptoRng>(&mut self, rng: &mut T) {
         self.commitments.clear();
         self.decrypted_shares.clear();
         self.decryption_keys.clear();
         self.invalid_private_shares.clear();
-        self.signer.reset_polys(rng);
+        self.signer.clear_polys();
         self.dkg_public_shares.clear();
         self.dkg_private_shares.clear();
         self.dkg_private_begin_msg = None;
         self.dkg_end_begin_msg = None;
         self.pending_public_shares_done = None;
         self.pending_private_shares_done = None;
+        // there is no empty value for this key, so the round's one is replaced
         self.kex_private_key = Scalar::random(rng);
         self.kex_public_keys.clear();
+    }
+
+    /// Leave the DKG round in progress: drop what it accumulated and go back to `Idle`
+    fn leave_dkg_round<T: RngCore + CryptoRng>(&mut self, rng: &mut T) -> Result<(), Error> {
+        self.clear_dkg_round(rng);
+        self.move_to(State::Idle)
+    }
+
+    /// What this signer still holds of a DKG round, by name; empty when it holds nothing.  The key
+    /// exchange key is not listed, because it is replaced and never empty.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn dkg_round_leftovers(&self) -> Vec<&'static str> {
+        let has_polynomial = |signer: &SignerType| {
+            let parties = signer.save().parties;
+            parties.iter().any(|(_, party)| party.polynomial.is_some())
+        };
+        let previous_has_polynomial = self
+            .previous_key
+            .as_ref()
+            .is_some_and(|key| has_polynomial(&key.signer));
+        [
+            ("polynomial", has_polynomial(&self.signer)),
+            ("previous key's polynomial", previous_has_polynomial),
+            ("commitments", !self.commitments.is_empty()),
+            ("decrypted_shares", !self.decrypted_shares.is_empty()),
+            ("decryption_keys", !self.decryption_keys.is_empty()),
+            (
+                "invalid_private_shares",
+                !self.invalid_private_shares.is_empty(),
+            ),
+            ("dkg_public_shares", !self.dkg_public_shares.is_empty()),
+            ("dkg_private_shares", !self.dkg_private_shares.is_empty()),
+            (
+                "dkg_private_begin_msg",
+                self.dkg_private_begin_msg.is_some(),
+            ),
+            ("dkg_end_begin_msg", self.dkg_end_begin_msg.is_some()),
+            (
+                "pending_public_shares_done",
+                self.pending_public_shares_done.is_some(),
+            ),
+            (
+                "pending_private_shares_done",
+                self.pending_private_shares_done.is_some(),
+            ),
+            ("kex_public_keys", !self.kex_public_keys.is_empty()),
+        ]
+        .into_iter()
+        .filter(|(_, held)| *held)
+        .map(|(name, _)| name)
+        .collect()
     }
 
     /// The ids of the DKG rounds that produced the keys this signer holds, newest first
@@ -660,6 +727,22 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         let mut responses = vec![];
         for packet in packets {
             let outbounds = self.process(packet, rng)?;
+            // In every test that goes through here: a signer that is in no DKG round holds
+            // nothing of one
+            #[cfg(test)]
+            if !self.state.is_dkg() {
+                let mut leftovers = self.dkg_round_leftovers();
+                if self.dkg_id == 0 {
+                    // it has begun no round yet, and still has the polynomial it was made with
+                    leftovers.retain(|name| *name != "polynomial");
+                }
+                assert!(
+                    leftovers.is_empty(),
+                    "signer {} is {:?} and still holds {leftovers:?}",
+                    self.signer_id,
+                    self.state
+                );
+            }
             for out in outbounds {
                 let msg = Packet {
                     version: WIRE_VERSION,
@@ -703,7 +786,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
             // DKG public phase
             (State::DkgPublicGather, Message::DkgPublicShares(msg)) => self.dkg_public_share(msg),
             (State::DkgPublicGather, Message::DkgPublicSharesDone(msg)) => {
-                self.dkg_public_shares_done(msg)
+                self.dkg_public_shares_done(msg, rng)
             }
             // DKG private phase
             (State::DkgPublicSharesDoneAck, Message::DkgPrivateBegin(msg)) => {
@@ -713,14 +796,16 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
                 self.dkg_private_shares(msg, rng)
             }
             (State::DkgPrivateGather, Message::DkgPrivateSharesDone(msg)) => {
-                self.dkg_private_shares_done(msg)
+                self.dkg_private_shares_done(msg, rng)
             }
             // DKG end phase: by the time we reach DkgPrivateSharesDoneAck we have all
             // public and private shares, so DkgEndBegin directly triggers dkg_ended
             (State::DkgPrivateSharesDoneAck, Message::DkgEndBegin(msg)) => {
                 let mut out = self.dkg_end_begin(msg)?;
                 out.push(self.dkg_ended(rng)?);
-                self.move_to(State::Idle)?;
+                // The round is over for this signer whatever it reported.  A new key is in
+                // `signer` by now, and nothing else of the round is needed again.
+                self.leave_dkg_round(rng)?;
                 Ok(out)
             }
             // Signing phase: NonceRequest accepted from any state.  From Idle or SignGather
@@ -755,6 +840,9 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
     }
 
     /// DKG is done so compute secrets
+    ///
+    /// [`Signer::process`] calls this for a `DkgEndBegin`, and then drops everything else the
+    /// round accumulated, whatever the outcome.
     pub fn dkg_ended<R: RngCore + CryptoRng>(&mut self, rng: &mut R) -> Result<Message, Error> {
         if !self.can_dkg_end() {
             return Ok(Message::DkgEnd(DkgEnd {
@@ -1062,8 +1150,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
                 state = ?self.state,
                 "Abandoning the DKG round in progress to sign under the held key"
             );
-            self.clear_dkg_round(rng);
-            self.state = State::Idle;
+            self.leave_dkg_round(rng)?;
         }
         // The coordinator holds this key, so an older one is superseded.  A newer one is not
         // dropped here: this could be an old request that this signer had missed.
@@ -1292,7 +1379,11 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         dkg_private_shares_digest(self.dkg_id, &self.dkg_private_shares)
     }
 
-    fn dkg_public_shares_done(&mut self, msg: &DkgPublicSharesDone) -> Result<Vec<Message>, Error> {
+    fn dkg_public_shares_done<R: RngCore + CryptoRng>(
+        &mut self,
+        msg: &DkgPublicSharesDone,
+        rng: &mut R,
+    ) -> Result<Vec<Message>, Error> {
         if msg.dkg_id != self.dkg_id {
             warn!(
                 signer_id = %self.signer_id,
@@ -1322,7 +1413,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
                 signer_id = %self.signer_id,
                 "signer_id not in DkgPublicSharesDone, coordinator did not receive our public shares"
             );
-            self.move_to(State::Idle)?;
+            self.leave_dkg_round(rng)?;
             return Ok(vec![]);
         }
         // Discard any shares already collected from signers not in the coordinator's accepted list
@@ -1351,9 +1442,10 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
         }
     }
 
-    fn dkg_private_shares_done(
+    fn dkg_private_shares_done<R: RngCore + CryptoRng>(
         &mut self,
         msg: &DkgPrivateSharesDone,
+        rng: &mut R,
     ) -> Result<Vec<Message>, Error> {
         if msg.dkg_id != self.dkg_id {
             warn!(
@@ -1384,7 +1476,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
                 signer_id = %self.signer_id,
                 "signer_id not in DkgPrivateSharesDone, coordinator did not receive our private shares"
             );
-            self.move_to(State::Idle)?;
+            self.leave_dkg_round(rng)?;
             return Ok(vec![]);
         }
         // Discard any shares already collected from signers not in the coordinator's accepted list
@@ -1478,7 +1570,7 @@ impl<SignerType: SignerTrait> Signer<SignerType> {
                 dkg_id = %self.dkg_id,
                 "DkgPrivateBegin public_shares_digest does not match our accepted public shares, not sending private shares"
             );
-            self.move_to(State::Idle)?;
+            self.leave_dkg_round(rng)?;
             return Ok(vec![]);
         }
         let mut msgs = vec![];
@@ -2767,5 +2859,210 @@ pub mod test {
             "a signer left out of DkgEndBegin must not complete DKG"
         );
         assert_eq!(signer.state, SignerState::Idle);
+    }
+
+    /// The ways a signer leaves a DKG round
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Leave {
+        LeftOutOfPublicSharesDone,
+        PrivateBeginDigestMismatch,
+        LeftOutOfPrivateSharesDone,
+        SigningRequest,
+        Failed,
+        Completed,
+    }
+
+    #[test]
+    #[cfg(feature = "with_v1")]
+    fn leaving_a_dkg_round_drops_it_v1() {
+        leaving_a_dkg_round_drops_it::<v1::Signer>();
+    }
+
+    #[test]
+    fn leaving_a_dkg_round_drops_it_v2() {
+        leaving_a_dkg_round_drops_it::<v2::Signer>();
+    }
+
+    /// However a signer leaves a DKG round, it keeps nothing of the round: no private polynomial,
+    /// no private shares or the keys that decrypted them, none of the round's messages, and not
+    /// the key exchange key it used.  The key it held is untouched.
+    fn leaving_a_dkg_round_drops_it<SignerType: SignerTrait>() {
+        use crate::net::{NonceRequest, SignatureType};
+
+        let mut rng = OsRng;
+        let private_key = Scalar::random(&mut rng);
+        let public_key = ecdsa::PublicKey::new(&private_key).unwrap();
+        let mut public_keys: PublicKeys = Default::default();
+        public_keys.signers.insert(0, public_key);
+        public_keys.key_ids.insert(1, public_key);
+        public_keys.signer_key_ids.insert(0, HashSet::from([1]));
+        let mut signer =
+            Signer::<SignerType>::new(1, 1, 1, 1, 0, vec![1], private_key, public_keys, &mut rng)
+                .unwrap();
+        signer.verify_packet_sigs = false;
+
+        let packet = |msg: Message| Packet {
+            version: WIRE_VERSION,
+            msg,
+            sig: vec![],
+        };
+        let key_shares = |signer: &Signer<SignerType>| {
+            let state = signer.signer.save();
+            let shares: Vec<_> = state
+                .parties
+                .iter()
+                .map(|(_, party)| party.private_keys.clone())
+                .collect();
+            (state.group_key, shares)
+        };
+
+        // A new signer has the polynomial it was made with and nothing else.  The check in
+        // `process_inbound_messages` allows for that when the signer ignores a packet.
+        assert_eq!(signer.dkg_round_leftovers(), ["polynomial"]);
+        let ignored = packet(Message::NonceRequest(NonceRequest {
+            dkg_id: 1,
+            sign_id: 1,
+            sign_iter_id: 1,
+            message: b"sign".to_vec(),
+            signature_type: SignatureType::Frost,
+        }));
+        let replies = signer.process_inbound_messages(&[ignored], &mut rng);
+        assert!(replies.unwrap().is_empty());
+
+        // A first round gives the signer a key, so that the later rounds have one to leave alone
+        let rounds = [
+            Leave::Completed,
+            Leave::LeftOutOfPublicSharesDone,
+            Leave::PrivateBeginDigestMismatch,
+            Leave::LeftOutOfPrivateSharesDone,
+            Leave::SigningRequest,
+            Leave::Failed,
+            Leave::Completed,
+        ];
+        for (dkg_id, leave) in (1u64..).zip(rounds) {
+            let key_before = key_shares(&signer);
+            let key_dkg_id_before = signer.key_dkg_id;
+            // the signer's own digest unless this round is to end on a wrong one
+            let digest =
+                |own: [u8; 32], wrong: Leave| if leave == wrong { [0xff; 32] } else { own };
+            // the accepted signers, with this signer left out if the round is to end that way
+            let accepted = |left_out: Leave| if leave == left_out { vec![] } else { vec![0] };
+
+            let begin = packet(Message::DkgBegin(DkgBegin {
+                dkg_id,
+                key_dkg_id: signer.key_dkg_id,
+            }));
+            let public_shares = signer.process(&begin, &mut rng).unwrap().remove(0);
+            let Message::DkgPublicShares(DkgPublicShares { kex_public_key, .. }) = &public_shares
+            else {
+                panic!("expected DkgPublicShares, got {public_shares:?}");
+            };
+            let kex_public_key = *kex_public_key;
+            // the check below means something: in a round the signer does hold these
+            assert!(signer.dkg_round_leftovers().contains(&"polynomial"));
+            assert_eq!(signer.kex_private_key * G, kex_public_key);
+            signer.process(&packet(public_shares), &mut rng).unwrap();
+
+            let mut end = None;
+            'round: {
+                let done = Message::DkgPublicSharesDone(DkgPublicSharesDone {
+                    dkg_id,
+                    signer_ids: accepted(Leave::LeftOutOfPublicSharesDone),
+                });
+                signer.process(&packet(done), &mut rng).unwrap();
+                if leave == Leave::LeftOutOfPublicSharesDone {
+                    break 'round;
+                }
+
+                let private_begin = Message::DkgPrivateBegin(DkgPrivateBegin {
+                    dkg_id,
+                    signer_ids: vec![0],
+                    key_ids: vec![],
+                    public_shares_digest: digest(
+                        dkg_public_shares_digest(dkg_id, &signer.dkg_public_shares),
+                        Leave::PrivateBeginDigestMismatch,
+                    ),
+                });
+                let mut out = signer.process(&packet(private_begin), &mut rng).unwrap();
+                if leave == Leave::PrivateBeginDigestMismatch {
+                    assert!(out.is_empty());
+                    break 'round;
+                }
+                signer.process(&packet(out.remove(0)), &mut rng).unwrap();
+                assert!(signer.dkg_round_leftovers().contains(&"decrypted_shares"));
+
+                let done = Message::DkgPrivateSharesDone(DkgPrivateSharesDone {
+                    dkg_id,
+                    signer_ids: accepted(Leave::LeftOutOfPrivateSharesDone),
+                });
+                signer.process(&packet(done), &mut rng).unwrap();
+                if leave == Leave::LeftOutOfPrivateSharesDone {
+                    break 'round;
+                }
+
+                if leave == Leave::SigningRequest {
+                    let request = Message::NonceRequest(NonceRequest {
+                        dkg_id: signer.key_dkg_id.unwrap(),
+                        sign_id: dkg_id,
+                        sign_iter_id: 1,
+                        message: b"sign".to_vec(),
+                        signature_type: SignatureType::Frost,
+                    });
+                    let out = signer.process(&packet(request), &mut rng).unwrap();
+                    assert!(matches!(out.as_slice(), [Message::NonceResponse(_)]));
+                    break 'round;
+                }
+
+                let end_begin = Message::DkgEndBegin(DkgEndBegin {
+                    dkg_id,
+                    signer_ids: vec![0],
+                    key_ids: vec![],
+                    private_shares_digest: digest(
+                        dkg_private_shares_digest(dkg_id, &signer.dkg_private_shares),
+                        Leave::Failed,
+                    ),
+                });
+                let out = signer.process(&packet(end_begin), &mut rng).unwrap();
+                let [Message::DkgEnd(dkg_end)] = out.as_slice() else {
+                    panic!("{leave:?}: expected DkgEnd, got {out:?}");
+                };
+                end = Some(dkg_end.status.clone());
+            }
+
+            let expected_state = if leave == Leave::SigningRequest {
+                SignerState::SignGather
+            } else {
+                SignerState::Idle
+            };
+            assert_eq!(signer.state, expected_state, "{leave:?}");
+            assert_eq!(
+                signer.dkg_round_leftovers(),
+                Vec::<&str>::new(),
+                "{leave:?}"
+            );
+            assert_ne!(signer.kex_private_key * G, kex_public_key, "{leave:?}");
+            // and so does a signer restored from its saved state
+            let restored = Signer::<SignerType>::load(&signer.save()).unwrap();
+            assert_eq!(
+                restored.dkg_round_leftovers(),
+                Vec::<&str>::new(),
+                "{leave:?}"
+            );
+            assert!(restored == signer, "{leave:?}");
+
+            if leave == Leave::Completed {
+                assert!(matches!(end, Some(DkgStatus::Success)), "{end:?}");
+                assert_eq!(signer.key_dkg_id, Some(dkg_id));
+                assert_ne!(key_shares(&signer), key_before);
+            } else {
+                if leave == Leave::Failed {
+                    assert!(matches!(end, Some(DkgStatus::Failure(_))), "{end:?}");
+                }
+                assert_eq!(signer.key_dkg_id, key_dkg_id_before, "{leave:?}");
+                assert!(key_shares(&signer) == key_before, "{leave:?}");
+            }
+        }
+        // the last round left it with two keys, and neither has a polynomial
+        assert_eq!(signer.held_key_dkg_ids(), [7, 1]);
     }
 }
