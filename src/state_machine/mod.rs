@@ -100,10 +100,11 @@ pub enum SignError {
     /// Too few keys are left to sign, because the signers listed are marked as malicious.
     ///
     /// The FIRE coordinator marks a signer that it was waiting for when a signing round timed out
-    /// waiting for signature shares.  The signer may only have been slow or offline.  It stays
-    /// marked, through later rounds and new keys, and its nonces are ignored, until the
-    /// application clears it from `malicious_signer_ids` in a saved state of the coordinator and
-    /// loads that.
+    /// waiting for signature shares.  The signer may only have been slow or offline, or the
+    /// coordinator was following a round that another one led.  It also marks a signer whose
+    /// signature shares are not for its own key IDs and parties.  A signer stays marked, through
+    /// later rounds and new keys, and its nonces are ignored, until the application clears it from
+    /// `malicious_signer_ids` in a saved state of the coordinator and loads that.
     #[error("Insufficient signers, {0:?} are malicious")]
     InsufficientSigners(Vec<u32>),
     /// Signature aggregator error
