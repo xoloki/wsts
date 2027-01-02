@@ -1917,7 +1917,7 @@ dependencies = [
 
 [[package]]
 name = "wsts"
-version = "16.0.0"
+version = "16.0.1"
 dependencies = [
  "aes-gcm",
  "bcs",
