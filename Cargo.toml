@@ -45,12 +45,14 @@ tracing = "0.1.37"
 tracing-subscriber = { version = "0.3.17", features = ["env-filter"], optional = true }
 
 [dev-dependencies]
+bcs = "0.2"
 bitcoin = { version = "0.32", default-features = false, features = ["serde", "rand-std"] }
 bitcoinconsensus = { version = "0.106.0", default-features = false }
 criterion = "0.5.1"
 tracing-subscriber = { version = "0.3.17", features = ["env-filter"] }
 rand = "0.8.5"
 rand_chacha = "0.3.1"
+serde_json = "1.0"
 
 [[bench]]
 name = "v1_bench"
